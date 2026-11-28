@@ -11,12 +11,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** All peers are memory queues. No LocalSocket, IP socket, process or real engine is used. */
 public final class EngineContractTest {
@@ -386,7 +388,38 @@ public final class EngineContractTest {
             check(closes.get() == before + 1, "Late audio open after session close is released");
         } finally { release.countDown(); io.shutdownNow(); }
     }
+    static void callFailureDiagnostics() throws Exception {
+        AtomicReference<String> remote = new AtomicReference<>("SIP_INVITE_487");
+        List<String> observed = new CopyOnWriteArrayList<>();
+        EngineSession.Listener listener = new EngineSession.Listener() {
+            public void onEvent(EngineSession.Identity i, EngineState.Event e) {}
+            public void onDisconnected(EngineSession.Identity i, Throwable e) {}
+        };
+        try (EngineSession session = new EngineSession(new EngineSession.Identity("4444444444444444444",0,19),
+                (path,timeout)->new MemoryTransport((t,r)-> {
+                    if ("acknowledgeLogs".equals(r.get("method"))) t.reply(r,EngineSession.map("ok",true));
+                    else t.frame(EngineSession.map("id",r.get("id"),"error",EngineSession.map("code",500,"message",remote.get())));
+                }),listener,true)) {
+            session.setPacketObserver(new EngineRpcClient.PacketObserver() {
+                public void onRpc(String method,long id,long ms,Map<String,Object> request,Map<String,Object> response,String error) {
+                    observed.add(JsonCodec.encode(request)+JsonCodec.encode(response));
+                }
+                public void onEventFrame(String event,Map<String,Object> frame) {}
+            });
+            session.connect(1000); observed.clear();
+            EngineRpcClient.RpcException failure=throwsType(EngineRpcClient.RpcException.class,()->session.dial("+447700900123"));
+            check(failure.code==500 && "SIP_INVITE_487".equals(failure.diagnosticCode()),"SIP failure survives RPC wrapper");
+            check(observed.size()==1 && observed.get(0).contains("SIP_INVITE_487") && !observed.get(0).contains("447700900123"),"Short control connection observes error without callee");
+            remote.set("Private detail +447700900123 token=private-proof");
+            failure=throwsType(EngineRpcClient.RpcException.class,()->session.dial("+447700900123"));
+            check("RPC_500".equals(failure.diagnosticCode()) && !observed.get(1).contains("private-proof"),"Free-form remote errors stay out of diagnostics");
+            int before=observed.size();session.acknowledgeLogs(Collections.singletonList("private-journal-key"));
+            check(observed.size()==before,"Log cleanup does not recursively record journal payloads");
+            check(CallFailure.sipStatus("SIP_INVITE_487")==487 && CallFailure.sipStatus("SIP_INVITE_487 extra")==0,"Only exact SIP status codes accepted");
+        }
+    }
     public static void main(String[] args) throws Exception {
+        callFailureDiagnostics();
         jsonAndPcm(); correlationAndEvents(); failuresAndReconnect(); sessionsAndPolicy(); pendingDialCancellation(); snapshotReadinessIsNotDisconnect(); audioTransportLifecycle();
         System.out.println("PASS " + checks + " checks; in-memory transports only; no device, engine, call, or SMS execution.");
     }

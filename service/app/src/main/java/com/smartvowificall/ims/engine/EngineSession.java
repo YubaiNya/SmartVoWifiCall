@@ -65,6 +65,7 @@ public final class EngineSession implements Closeable {
   private final Set<EngineRpcClient> controls = ConcurrentHashMap.newKeySet();
   private final Set<AudioTransport> audioTransports = ConcurrentHashMap.newKeySet();
   private volatile boolean closed;
+  private volatile EngineRpcClient.PacketObserver packetObserver;
   private final boolean billableAllowed;
   private EngineState state = new EngineState();
 
@@ -95,6 +96,7 @@ public final class EngineSession implements Closeable {
     connect(DEFAULT_TIMEOUT_MS);
   }
   public void setPacketObserver(EngineRpcClient.PacketObserver observer) {
+    packetObserver = observer;
     client.setPacketObserver(observer);
   }
   public void connect(int timeoutMs) throws IOException {
@@ -250,6 +252,35 @@ public final class EngineSession implements Closeable {
           @Override
           public void onDisconnected(Throwable ignored) { /* Request reports this error. */ }
         });
+    // Short-lived call-control connections previously bypassed diagnostics.
+    // Observe structural results only; dialed numbers, DTMF, SMS text, arbitrary
+    // remote messages, and journal acknowledgement payloads must never be logged.
+    EngineRpcClient.PacketObserver observer = packetObserver;
+    if (observer != null && !"acknowledgeLogs".equals(method)) {
+      rpc.setPacketObserver(new EngineRpcClient.PacketObserver() {
+        public void onRpc(String operation, long id, long elapsed,
+            Map<String, Object> request, Map<String, Object> response, String error) {
+          if ("hello".equals(operation)) return;
+          Map<String, Object> safeResponse = new LinkedHashMap<>();
+          if (response != null && response.get("error") instanceof Map) {
+            Map<?, ?> detail = (Map<?, ?>) response.get("error");
+            Object rawCode = detail.get("code");
+            long code = rawCode instanceof Number ? ((Number) rawCode).longValue() : 500;
+            Object message = detail.get("message");
+            safeResponse.put("error", map("code", code, "message",
+                CallFailure.safeRemote(message instanceof String ? (String) message : null, code)));
+          } else if (response != null && response.get("result") instanceof Map) {
+            Object state = ((Map<?, ?>) response.get("result")).get("state");
+            if (state instanceof String && Arrays.asList("IDLE","DIALING","CONNECTING","RINGING","IN_CALL","ENDED").contains(state))
+              safeResponse.put("result", map("state", state));
+          }
+          observer.onRpc(operation, id, elapsed,
+              map("id", id, "method", operation, "params", Collections.emptyMap()), safeResponse,
+              error == null ? null : "CONTROL_REQUEST_FAILED");
+        }
+        public void onEventFrame(String event, Map<String, Object> frame) { /* Main connection owns events. */ }
+      });
+    }
     synchronized (controls) {
       if (closed || !client.isConnected()) {
         rpc.close();

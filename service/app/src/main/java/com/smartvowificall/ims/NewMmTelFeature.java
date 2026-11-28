@@ -168,7 +168,7 @@ final class NewMmTelFeature extends MmTelFeature {
         || (appliedCallVersion != null && (!version.epoch.equals(appliedCallVersion.epoch)
             || version.isOlderThan(appliedCallVersion)))) return;
     appliedCallVersion = version;
-    session.ended(false);
+    session.ended(EngineState.text(data, "reason"));
     b.callActive = !calls.isEmpty() || pendingOutgoing != null;
   }
   void snapshot(Map<String, Object> data) {

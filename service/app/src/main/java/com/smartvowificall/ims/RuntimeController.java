@@ -1747,6 +1747,8 @@ final class RuntimeController {
         if (uptimeSec != null) b.engineUptimeSec = uptimeSec;
         Object behavior = state.get("behavior");
         if (behavior instanceof Map) b.behavior = EngineState.immutableMap((Map<String, Object>) behavior);
+        Object termination = state.get("lastCallTermination");
+        if (termination instanceof Map) b.lastCallTermination = EngineState.immutableMap((Map<String, Object>) termination);
         b.ims = String.valueOf(state.get("ims"));
         b.tunnel = EngineState.text(state, "tunnel");
         boolean registered = "REGISTERED".equals(b.ims) && isTunnelHealthy(b.tunnel) && radioReady(b);
@@ -1910,6 +1912,7 @@ final class RuntimeController {
             .put("engineProcessId", b.enginePid).put("engineUptimeSec", b.engineUptimeSec)
             .put("engineTransport", b.engineTransport)
             .put("behavior", new JSONObject(b.behavior))
+            .put("lastCallTermination", new JSONObject(b.lastCallTermination))
             .put("tunnel", b.tunnel).put("callActive", b.callActive)
             .put("callSnapshotError", b.callSnapshotError)
             .put("voiceServiceOverride", Boolean.TRUE.equals(b.voiceServiceOverride.lastApplied()))
@@ -1957,6 +1960,7 @@ final class RuntimeController {
     volatile long enginePid, engineUptimeSec;
     volatile String engineTransport = "UNKNOWN";
     volatile Map<String, Object> behavior = Collections.emptyMap();
+    volatile Map<String, Object> lastCallTermination = Collections.emptyMap();
     Binding(RootSupervisor.Sim sim, String iface, String clashNetnsId) {
       this.sim = sim;
       this.iface = iface == null ? "" : iface;

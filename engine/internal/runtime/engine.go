@@ -564,7 +564,9 @@ func (e *Engine) GetStatus() map[string]any {
 	ims := e.imsState
 	state := e.behavior.Snapshot(time.Now())
 	expiryKnown := false
+	var lastCallTermination map[string]any
 	if sc := e.sipClient; sc != nil {
+		lastCallTermination = sc.LastCallTermination()
 		expiryKnown = sc.RegistrationExpiryKnown()
 		if ims == "REGISTERED" && !sc.Registered() {
 			ims = "DISCONNECTED"
@@ -585,6 +587,7 @@ func (e *Engine) GetStatus() map[string]any {
 		"processStartedAtMs":      e.startedAt.UnixMilli(),
 		"behavior":                state,
 		"registrationExpiryKnown": expiryKnown,
+		"lastCallTermination":     lastCallTermination,
 	}
 }
 

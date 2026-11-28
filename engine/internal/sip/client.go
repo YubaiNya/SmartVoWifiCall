@@ -56,6 +56,9 @@ type callDialog struct {
 	inviteReq    *Message // for incoming INVITE 200/486 reply or outgoing CANCEL
 	inviteBranch string
 	inviteCSeq   int
+	inviteVia    string // immutable original transaction headers, also used by CANCEL/non-2xx ACK
+	inviteFrom   string
+	inviteRoute  string
 	doneCh       chan struct{}
 	resultStage  string
 	resultErr    error
@@ -72,26 +75,27 @@ type Client struct {
 	security      *imsSecurity
 	protectedPort atomic.Uint32
 
-	mu              sync.Mutex
-	registered      bool
-	registeredUntil time.Time
-	refreshAt       time.Time
-	expiryKnown     bool
-	recovering      bool
-	regState        string
-	regCallID       string
-	regCSeq         int
-	associatedURI   string
-	serviceRoute    string
-	epoch           string
-	revision        int64
-	activeCall      *callDialog
-	pendingTx       map[string]chan *Message // keyed by Via branch
-	rpRef           atomic.Uint32
-	cseq            atomic.Uint32
-	closed          bool
-	stopCh          chan struct{}
-	wg              sync.WaitGroup
+	mu                  sync.Mutex
+	registered          bool
+	registeredUntil     time.Time
+	refreshAt           time.Time
+	expiryKnown         bool
+	recovering          bool
+	regState            string
+	regCallID           string
+	regCSeq             int
+	associatedURI       string
+	serviceRoute        string
+	epoch               string
+	revision            int64
+	activeCall          *callDialog
+	lastCallTermination map[string]any
+	pendingTx           map[string]*clientTransaction // branch plus validated CSeq/method and Call-ID
+	rpRef               atomic.Uint32
+	cseq                atomic.Uint32
+	closed              bool
+	stopCh              chan struct{}
+	wg                  sync.WaitGroup
 }
 
 func NewClient(cfg ClientConfig) (*Client, error) {
@@ -117,7 +121,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		regState:  "IDLE",
 		regCallID: randHex(16),
 		epoch:     "ep-" + randHex(6),
-		pendingTx: make(map[string]chan *Message),
+		pendingTx: make(map[string]*clientTransaction),
 		stopCh:    make(chan struct{}),
 	}
 	c.cseq.Store(1)
@@ -251,7 +255,7 @@ func (c *Client) Register(ctx context.Context) (result error) {
 			if pau := resp.GetHeader("P-Associated-URI"); pau != "" {
 				c.associatedURI = strings.Trim(strings.Split(pau, ",")[0], " <>")
 			}
-			if sr := resp.GetHeader("Service-Route"); sr != "" {
+			if sr := strings.Join(resp.GetAllHeaders("Service-Route"), ", "); sr != "" {
 				c.serviceRoute = sr
 			}
 			c.mu.Unlock()
@@ -377,6 +381,10 @@ func (c *Client) Dial(ctx context.Context, recipient string) (map[string]any, er
 	branch := "z9hG4bK" + randHex(8)
 	cseq := int(c.cseq.Add(1))
 	localTag := randHex(6)
+	fromURI := c.associatedURI
+	if fromURI == "" {
+		fromURI = c.cfg.IMPU
+	}
 	rtpPort := uint16(40000 + (cseq%1000)*2)
 	peer := strings.TrimPrefix(recipient, "tel:")
 	reqURI := recipient
@@ -395,6 +403,9 @@ func (c *Client) Dial(ctx context.Context, recipient string) (map[string]any, er
 		localRTPPort: rtpPort,
 		inviteBranch: branch,
 		inviteCSeq:   cseq,
+		inviteVia:    fmt.Sprintf("SIP/2.0/UDP %s;branch=%s;rport", net.JoinHostPort(c.localIP.String(), strconv.Itoa(int(c.localPort()))), branch),
+		inviteFrom:   fmt.Sprintf("<%s>;tag=%s", fromURI, localTag),
+		inviteRoute:  c.serviceRoute,
 		doneCh:       make(chan struct{}),
 	}
 	c.activeCall = dlg
@@ -410,23 +421,22 @@ func (c *Client) Dial(ctx context.Context, recipient string) (map[string]any, er
 		SessionID:  uint64(time.Now().Unix()),
 		IncludeAMR: c.cfg.IncludeAMR,
 	})
-	fromURI := c.effectiveFromURI()
 	inv := &Message{Method: "INVITE", RequestURI: reqURI, Body: sdp}
-	inv.AddHeader("Via", fmt.Sprintf("SIP/2.0/UDP %s;branch=%s;rport", net.JoinHostPort(c.localIP.String(), strconv.Itoa(int(c.localPort()))), branch))
+	inv.AddHeader("Via", dlg.inviteVia)
 	inv.AddHeader("Max-Forwards", "70")
-	inv.AddHeader("From", fmt.Sprintf("<%s>;tag=%s", fromURI, localTag))
+	inv.AddHeader("From", dlg.inviteFrom)
 	inv.AddHeader("To", fmt.Sprintf("<%s>", reqURI))
 	inv.AddHeader("Call-ID", sipCID)
 	inv.AddHeader("CSeq", fmt.Sprintf("%d INVITE", cseq))
 	inv.AddHeader("Contact", c.contactURI())
-	if sr := c.effectiveServiceRoute(); sr != "" {
+	if sr := dlg.inviteRoute; sr != "" {
 		inv.AddHeader("Route", sr)
 	}
 	inv.AddHeader("Supported", "100rel")
 	inv.AddHeader("Content-Type", "application/sdp")
 	inv.AddHeader("Allow", "INVITE, ACK, CANCEL, BYE, PRACK, UPDATE, MESSAGE")
 
-	txCh := c.registerTx(branch)
+	txCh := c.registerTx(branch, inv)
 	defer c.unregisterTx(branch)
 	if err := c.sendSIP(inv); err != nil {
 		c.endDialog(dlg, "SEND_FAILED")
@@ -530,6 +540,7 @@ func (c *Client) Dial(ctx context.Context, recipient string) (map[string]any, er
 		case <-dlg.doneCh:
 			return map[string]any{"callId": dlg.id, "state": "ENDED"}, nil
 		case <-ctx.Done():
+			c.traceCallAction("DIAL_CONTEXT_CANCELLED", dlg)
 			_, _ = c.CancelCall(context.Background(), dlg.id)
 			return nil, ctx.Err()
 		}
@@ -605,12 +616,15 @@ func (c *Client) captureDialogRouting(dlg *callDialog, resp *Message) {
 	if len(rrs) > 0 {
 		// RFC 3261 §12.1.2: UAC route set is the Record-Route headers in reverse order.
 		var routes []string
-		for i := len(rrs) - 1; i >= 0; i-- {
-			for _, part := range strings.Split(rrs[i], ",") {
+		for _, header := range rrs {
+			for _, part := range contactValues(header) {
 				if p := strings.TrimSpace(part); p != "" {
 					routes = append(routes, p)
 				}
 			}
+		}
+		for i, j := 0, len(routes)-1; i < j; i, j = i+1, j-1 {
+			routes[i], routes[j] = routes[j], routes[i]
 		}
 		if len(routes) > 0 {
 			dlg.routeSet = routes
@@ -619,8 +633,6 @@ func (c *Client) captureDialogRouting(dlg *callDialog, resp *Message) {
 }
 
 func (c *Client) CancelCall(ctx context.Context, callID string) (map[string]any, error) {
-	fromURI := c.effectiveFromURI()
-	sr := c.effectiveServiceRoute()
 	c.mu.Lock()
 	dlg := c.activeCall
 	if dlg == nil || dlg.id != callID {
@@ -628,17 +640,18 @@ func (c *Client) CancelCall(ctx context.Context, callID string) (map[string]any,
 		return map[string]any{"callId": callID, "state": "ENDED"}, nil
 	}
 	cancelMsg := &Message{Method: "CANCEL", RequestURI: dlg.remoteURI}
-	cancelMsg.AddHeader("Via", fmt.Sprintf("SIP/2.0/UDP %s:%d;branch=%s;rport", c.localIP.String(), c.sock.LocalPort(), dlg.inviteBranch))
+	cancelMsg.AddHeader("Via", dlg.inviteVia)
 	cancelMsg.AddHeader("Max-Forwards", "70")
-	cancelMsg.AddHeader("From", fmt.Sprintf("<%s>;tag=%s", fromURI, dlg.localTag))
+	cancelMsg.AddHeader("From", dlg.inviteFrom)
 	cancelMsg.AddHeader("To", fmt.Sprintf("<%s>", dlg.remoteURI))
 	cancelMsg.AddHeader("Call-ID", dlg.sipCallID)
 	cancelMsg.AddHeader("CSeq", fmt.Sprintf("%d CANCEL", dlg.inviteCSeq))
-	if sr != "" {
-		cancelMsg.AddHeader("Route", sr)
+	if dlg.inviteRoute != "" {
+		cancelMsg.AddHeader("Route", dlg.inviteRoute)
 	}
 	c.mu.Unlock()
 
+	c.traceCallAction("LOCAL_CANCEL_REQUESTED", dlg)
 	_ = c.sendSIP(cancelMsg)
 	c.endDialog(dlg, "CANCELED")
 	return map[string]any{"callId": callID, "state": "ENDED"}, nil
@@ -674,6 +687,7 @@ func (c *Client) Hangup(ctx context.Context, callID string) (map[string]any, err
 	}
 	c.mu.Unlock()
 
+	c.traceCallAction("LOCAL_HANGUP_REQUESTED", dlg)
 	_ = c.sendSIP(bye)
 	c.endDialog(dlg, "HANGUP")
 	return map[string]any{"callId": callID, "state": "ENDED"}, nil
@@ -740,11 +754,11 @@ func (c *Client) rxLoopSocket(socket *ipsec.UDPSocket) {
 		if msg.IsResponse {
 			branch := extractBranch(msg.GetHeader("Via"))
 			c.mu.Lock()
-			ch := c.pendingTx[branch]
+			tx := c.pendingTx[branch]
 			c.mu.Unlock()
-			if ch != nil {
+			if tx != nil && tx.matches(msg) {
 				select {
-				case ch <- msg:
+				case tx.responses <- msg:
 				default:
 				}
 			}
@@ -875,9 +889,13 @@ func (c *Client) sendACK(dlg *callDialog, resp *Message) {
 	}
 	branch := "z9hG4bK" + randHex(8)
 	ack := &Message{Method: "ACK", RequestURI: target}
-	ack.AddHeader("Via", fmt.Sprintf("SIP/2.0/UDP %s;branch=%s;rport", net.JoinHostPort(c.localIP.String(), strconv.Itoa(int(c.localPort()))), branch))
+	via := fmt.Sprintf("SIP/2.0/UDP %s;branch=%s;rport", net.JoinHostPort(c.localIP.String(), strconv.Itoa(int(c.localPort()))), branch)
+	if resp.StatusCode >= 300 {
+		via = dlg.inviteVia
+	}
+	ack.AddHeader("Via", via)
 	ack.AddHeader("Max-Forwards", "70")
-	ack.AddHeader("From", fmt.Sprintf("<%s>;tag=%s", c.effectiveFromURI(), dlg.localTag))
+	ack.AddHeader("From", dlg.inviteFrom)
 	ack.AddHeader("To", resp.GetHeader("To"))
 	ack.AddHeader("Call-ID", dlg.sipCallID)
 	ack.AddHeader("CSeq", fmt.Sprintf("%d ACK", dlg.inviteCSeq))
@@ -885,6 +903,8 @@ func (c *Client) sendACK(dlg *callDialog, resp *Message) {
 		for _, r := range dlg.routeSet {
 			ack.AddHeader("Route", r)
 		}
+	} else if dlg.inviteRoute != "" {
+		ack.AddHeader("Route", dlg.inviteRoute)
 	}
 	_ = c.sendSIP(ack)
 }
@@ -915,6 +935,8 @@ func (c *Client) endDialog(dlg *callDialog, reason string) {
 		c.mu.Unlock()
 		return
 	}
+	c.lastCallTermination = c.callTermination(dlg, reason)
+	termination := c.lastCallTermination
 	dlg.stage = "ENDED"
 	c.revision++
 	rev := c.revision
@@ -928,6 +950,9 @@ func (c *Client) endDialog(dlg *callDialog, reason string) {
 	}
 	c.mu.Unlock()
 
+	if c.cfg.Logger != nil {
+		c.cfg.Logger.Info("call", "CALL_TERMINATED", termination)
+	}
 	if c.cfg.OnMediaStop != nil {
 		c.cfg.OnMediaStop(dlg.id)
 	}
@@ -958,10 +983,11 @@ func (c *Client) emitCallEvent(eventName string, dlg *callDialog, rev int64) {
 	})
 }
 
-func (c *Client) registerTx(branch string) chan *Message {
+func (c *Client) registerTx(branch string, request *Message) chan *Message {
 	ch := make(chan *Message, 8)
+	n, method, _ := parseCSeq(request.GetHeader("CSeq"))
 	c.mu.Lock()
-	c.pendingTx[branch] = ch
+	c.pendingTx[branch] = &clientTransaction{responses: ch, cseq: n, method: method, callID: request.GetHeader("Call-ID")}
 	c.mu.Unlock()
 	return ch
 }
@@ -988,11 +1014,16 @@ func (c *Client) sendSIP(msg *Message) error {
 		msg.AddHeader("Security-Verify", verify)
 	}
 	c.traceRegistration("out", msg)
-	return socket.WriteTo(c.pcscf, port, msg.Encode())
+	err := socket.WriteTo(c.pcscf, port, msg.Encode())
+	if err != nil && c.cfg.Logger != nil && callMethod(msg) != "" {
+		c.cfg.Logger.Auth(map[string]any{"protocol": "sip", "stage": "call_transport", "slot": c.cfg.Slot, "session": c.epoch,
+			"dialog": c.traceID(msg.GetHeader("Call-ID")), "transaction": c.traceID(extractBranch(msg.GetHeader("Via"))), "result": "SEND_FAILED"})
+	}
+	return err
 }
 
 func (c *Client) sendRequestWaitFinal(ctx context.Context, branch string, msg *Message) (*Message, error) {
-	ch := c.registerTx(branch)
+	ch := c.registerTx(branch, msg)
 	defer c.unregisterTx(branch)
 	for attempt := 0; attempt < 3; attempt++ {
 		if err := c.sendSIP(msg); err != nil {

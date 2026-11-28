@@ -345,7 +345,22 @@ public final class CallIntegrationTest {
             check(failures.get()==1,"Blocking cleanup never duplicates media failure callback");
         }
     }
+    static void sipFailureReachesFramework()throws Exception{
+        try(Harness h=new Harness((t,r)->{
+            if(!"dial".equals(r.get("method")))return false;
+            t.frame(EngineSession.map("id",r.get("id"),"error",EngineSession.map("code",500,"message","SIP_INVITE_487")));
+            return true;
+        })){
+            NewCallSession c=h.call();c.setListener(new ImsCallSessionListener());c.start("+447700900123",c.profile);
+            await(()->c.ended&&c.terminalReason!=null,"SIP failure completes dial");
+            h.state(()->check(c.terminalReason.extraCode==487&&"SIP_INVITE_487".equals(c.terminalReason.extraMessage),"Framework receives concrete SIP cause"));
+            NewCallSession eventFirst=h.call();
+            h.state(()->eventFirst.ended("SIP_487"));
+            check(eventFirst.terminalReason.extraCode==487 && eventFirst.terminalReason.code==ImsReasonInfo.CODE_USER_TERMINATED_BY_REMOTE,"Terminal event preserves SIP status and existing framework policy");
+        }
+    }
     public static void main(String[] args)throws Exception{
+        sipFailureReachesFramework();
         Context.enforceMicrophoneForeground=true;
         pendingCancellation();listenerAndStates();audioFailureAndRace();dtmfDoesNotTerminate();cancelAnswerRace();binaryAudioTransport();
         foregroundLifecycle();foregroundCancellationAndDenials();captureDiagnosticsAndMute();captureFailureAndServiceLoss();failureBeforeBlockingTeardown();

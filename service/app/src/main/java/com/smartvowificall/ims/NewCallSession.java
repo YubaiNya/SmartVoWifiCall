@@ -29,7 +29,7 @@ final class NewCallSession extends ImsCallSessionImplBase {
   private static String failureCode(Throwable error) {
     if (error == null) return "none";
     if (error instanceof EngineRpcClient.RpcException)
-      return "RPC_" + ((EngineRpcClient.RpcException) error).code;
+      return ((EngineRpcClient.RpcException) error).diagnosticCode();
     String message = error.getMessage();
     return message != null && message.matches("[A-Z0-9_]{3,80}")
         ? message : error.getClass().getSimpleName();
@@ -128,8 +128,8 @@ final class NewCallSession extends ImsCallSessionImplBase {
       if (!ended) {
         if (!id.isEmpty())
           bestEffortEnd(initiated ? "hangup" : "cancelCall");
-        endWith(cancelRequested ? ImsReasonInfo.CODE_USER_TERMINATED
-                                : ImsReasonInfo.CODE_LOCAL_SERVICE_UNAVAILABLE);
+        if (cancelRequested) endWith(ImsReasonInfo.CODE_USER_TERMINATED);
+        else endWith(ImsReasonInfo.CODE_LOCAL_SERVICE_UNAVAILABLE, failureCode(error));
       }
       return;
     }
@@ -341,13 +341,24 @@ final class NewCallSession extends ImsCallSessionImplBase {
             : cancelRequested ? ImsReasonInfo.CODE_USER_TERMINATED
                               : ImsReasonInfo.CODE_USER_TERMINATED_BY_REMOTE);
   }
+  void ended(String reason) {
+    String code = CallFailure.terminalCode(reason);
+    if (!code.isEmpty() && !cancelRequested)
+      // Preserve framework fallback policy while exposing the precise SIP cause.
+      endWith(ImsReasonInfo.CODE_USER_TERMINATED_BY_REMOTE, code);
+    else ended(false);
+  }
   private void endWith(int reason) {
+    endWith(reason, "");
+  }
+  private void endWith(int reason, String diagnostic) {
     trace("end reason=" + reason);
     if (ended)
       return;
     ended = true;
     state = State.TERMINATED;
-    terminalReason = RuntimeController.reason(reason);
+    terminalReason = diagnostic.isEmpty() ? RuntimeController.reason(reason)
+        : new ImsReasonInfo(reason, CallFailure.sipStatus(diagnostic), diagnostic);
     PcmAudio closingAudio = audio;
     audio = null;
     if (!id.isEmpty())

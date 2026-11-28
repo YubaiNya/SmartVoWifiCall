@@ -57,6 +57,9 @@ public final class EngineRpcClient implements Closeable {
     public String remoteMessage() {
       return EngineState.text(error, "message");
     }
+    public String diagnosticCode() {
+      return CallFailure.safeRemote(remoteMessage(), code);
+    }
   }
   public static final class RequestTimeoutException extends IOException {
     public final String method;

@@ -113,6 +113,7 @@ func (c *Client) traceRegistration(direction string, m *Message) {
 		return
 	}
 	if m.Method != "REGISTER" && !strings.HasSuffix(strings.ToUpper(strings.TrimSpace(m.GetHeader("CSeq"))), " REGISTER") {
+		c.traceCallMessage(direction, m)
 		return
 	}
 	headers := make([]map[string]any, 0, len(m.Headers))
