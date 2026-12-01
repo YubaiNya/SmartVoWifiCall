@@ -88,18 +88,20 @@ func (osTimeoutErr) Temporary() bool { return true }
 
 // Tunnel carries inner IPv4 or IPv6 UDP/TCP over userspace ESP.
 type Tunnel struct {
-	mu          sync.RWMutex
-	localIP     net.IP
-	outSA       *SA
-	inSA        *SA
-	transport   PacketTransport
-	udpPorts    map[uint16]*UDPSocket
-	udpSecurity map[uint16]*UDPProtection
-	inSecurity  map[uint32]*UDPProtection
-	tcpConns    map[tcpKey]*VirtualTCPConn
-	nextPort    uint16
-	ipID        atomic.Uint32
-	closed      atomic.Bool
+	mu                                                                       sync.RWMutex
+	localIP                                                                  net.IP
+	outSA                                                                    *SA
+	inSA                                                                     *SA
+	transport                                                                PacketTransport
+	fragments                                                                map[string]*fragmentSet
+	txFragments, rxFragments, rxReassembled, fragmentDrops, unsupportedInner atomic.Uint64
+	udpPorts                                                                 map[uint16]*UDPSocket
+	udpSecurity                                                              map[uint16]*UDPProtection
+	inSecurity                                                               map[uint32]*UDPProtection
+	tcpConns                                                                 map[tcpKey]*VirtualTCPConn
+	nextPort                                                                 uint16
+	ipID                                                                     atomic.Uint32
+	closed                                                                   atomic.Bool
 }
 
 type tcpKey struct {
@@ -214,12 +216,7 @@ func (t *Tunnel) SendUDP(srcPort uint16, dstIP net.IP, dstPort uint16, payload [
 		}
 		proto = 50
 	}
-	ipPkt, nextHeader := buildIP(srcIP, dstIP, proto, uint16(t.ipID.Add(1)), udp)
-	esp, err := outSA.Encrypt(nextHeader, ipPkt)
-	if err != nil {
-		return err
-	}
-	return tr.SendESP(esp)
+	return t.sendUDPIP(srcIP, dstIP, proto, udp, outSA, tr)
 }
 
 func (t *Tunnel) sendTCP(srcPort uint16, dstIP net.IP, dstPort uint16, seq, ack uint32, flags byte, window uint16, payload []byte) error {
@@ -273,17 +270,44 @@ func (t *Tunnel) HandleESP(esp []byte) error {
 			return nil
 		}
 		proto, srcIP, dstIP, body = inner[9], net.IP(inner[12:16]), net.IP(inner[16:20]), inner[ihl:total]
+		if !dstIP.Equal(t.localIP) {
+			return nil
+		}
+		flags := binary.BigEndian.Uint16(inner[6:8])
+		if flags&0x3fff != 0 {
+			body, err = t.reassemble(srcIP, dstIP, proto, uint32(binary.BigEndian.Uint16(inner[4:6])), int(flags&0x1fff)*8, flags&0x2000 != 0, body)
+			if err != nil || body == nil {
+				return err
+			}
+		}
 	} else if nextHdr == 41 && len(inner) >= 40 && inner[0]>>4 == 6 {
 		total := 40 + int(binary.BigEndian.Uint16(inner[4:6]))
 		if total > len(inner) {
 			return nil
 		}
 		proto, srcIP, dstIP, body = inner[6], net.IP(inner[8:24]), net.IP(inner[24:40]), inner[40:total]
+		if !dstIP.Equal(t.localIP) {
+			return nil
+		}
+		if proto == 44 {
+			if len(body) < 8 {
+				return errors.New("IP_FRAGMENT_INVALID")
+			}
+			flags := binary.BigEndian.Uint16(body[2:4])
+			proto = body[0]
+			body, err = t.reassemble(srcIP, dstIP, proto, binary.BigEndian.Uint32(body[4:8]), int(flags&0xfff8), flags&1 != 0, body[8:])
+			if err != nil || body == nil {
+				return err
+			}
+		}
 	} else {
 		return nil
 	}
 	if !dstIP.Equal(t.localIP) {
 		return nil
+	}
+	if proto != 50 && proto != ProtoUDP && proto != ProtoTCP {
+		t.unsupportedInner.Add(1)
 	}
 	var protection *UDPProtection
 	if proto == 50 {

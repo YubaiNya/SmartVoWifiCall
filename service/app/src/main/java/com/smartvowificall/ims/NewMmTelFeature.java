@@ -77,6 +77,7 @@ final class NewMmTelFeature extends MmTelFeature {
   }
   synchronized void registrationChanged(boolean value) {
     registered = value;
+    sms.registrationChanged(value);
     int mask = value && rt.billable(slot) ? enabledCaps : 0;
     if (ready && mask != publishedCaps) {
       MmTelCapabilities caps = new MmTelCapabilities();

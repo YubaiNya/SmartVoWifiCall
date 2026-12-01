@@ -85,6 +85,8 @@ func compactName(lower string) string {
 		return "c"
 	case "content-length":
 		return "l"
+	case "accept-contact":
+		return "a"
 	case "supported":
 		return "k"
 	default:
@@ -110,14 +112,22 @@ func (m *Message) Encode() []byte {
 				name = short
 			}
 		}
-		fmt.Fprintf(&buf, "%s: %s\r\n", name, h.Value)
+		if m.CompactHeaders {
+			fmt.Fprintf(&buf, "%s:%s\r\n", name, h.Value)
+		} else {
+			fmt.Fprintf(&buf, "%s: %s\r\n", name, h.Value)
+		}
 	}
 	if !hasCL {
 		name := "Content-Length"
 		if m.CompactHeaders {
 			name = "l"
 		}
-		fmt.Fprintf(&buf, "%s: %d\r\n", name, len(m.Body))
+		if m.CompactHeaders {
+			fmt.Fprintf(&buf, "%s:%d\r\n", name, len(m.Body))
+		} else {
+			fmt.Fprintf(&buf, "%s: %d\r\n", name, len(m.Body))
+		}
 	}
 	buf.WriteString("\r\n")
 	buf.Write(m.Body)

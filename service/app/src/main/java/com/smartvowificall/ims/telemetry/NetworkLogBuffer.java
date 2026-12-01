@@ -76,7 +76,7 @@ public final class NetworkLogBuffer {
     row.put("direction", "inbound_event");
     row.put("slot", slot);
     row.put("event", safeStr(eventName, 64));
-    row.put("packet", LogSanitizer.sanitizeStructure(frame));
+    row.put("packet", "smsReceived".equals(eventName) ? new LinkedHashMap<>() : LogSanitizer.sanitizeStructure(frame));
     push(row);
   }
 

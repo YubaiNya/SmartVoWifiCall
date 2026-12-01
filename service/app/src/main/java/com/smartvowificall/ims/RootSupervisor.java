@@ -193,6 +193,12 @@ final class RootSupervisor {
     return new JSONObject(helper(sb.toString()));
   }
 
+  String readSmsc(Sim sim) throws Exception {
+    JSONObject result=identityCall("smsc-read",String.valueOf(sim.policy.subId),String.valueOf(sim.policy.slotId));
+    String centre=result.optString("smsc","");
+    if(!result.optBoolean("ok")||!centre.matches("\\+?[0-9]{3,20}"))throw new IOException("SMS_SMSC_UNAVAILABLE");
+    return centre;
+  }
   String helper(String args) throws Exception {
     return run("CLASSPATH=" + quote(context.getApplicationInfo().sourceDir)
         + " /system/bin/app_process /system/bin com.smartvowificall.ims.root.RootIdentityMain " + args);

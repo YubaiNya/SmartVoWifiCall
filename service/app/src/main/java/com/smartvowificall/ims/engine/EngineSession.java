@@ -238,6 +238,16 @@ public final class EngineSession implements Closeable {
       throw new IllegalArgumentException("SMS fields required");
     return call("sendSms", map("number", number, "text", text));
   }
+  public Map<String,Object> sendSmsPdu(String smsc,byte[] pdu) throws IOException {
+    gate();
+    if(pdu==null||pdu.length<2||pdu.length>232) throw new IllegalArgumentException("SMS_PDU_INVALID");
+    return controlRequest("sendSmsPdu",map("smsc",smsc==null?"":smsc,"pdu",java.util.Base64.getEncoder().encodeToString(pdu)),70000);
+  }
+  public Map<String,Object> getPendingSms() throws IOException { return call("getPendingSms",Collections.emptyMap()); }
+  public Map<String,Object> acknowledgeSms(String id,int result,byte[] pdu) throws IOException {
+    if(id==null||!id.matches("[a-f0-9]{64}")||result<1||result>4||pdu==null||pdu.length>232) throw new IllegalArgumentException("SMS_ACK_INVALID");
+    return call("acknowledgeSms",map("smsId",id,"result",result,"pdu",java.util.Base64.getEncoder().encodeToString(pdu)));
+  }
   private Map<String, Object> call(String method, Map<String, Object> params) throws IOException {
     return controlRequest(method, params, DEFAULT_TIMEOUT_MS);
   }
@@ -270,7 +280,13 @@ public final class EngineSession implements Closeable {
             safeResponse.put("error", map("code", code, "message",
                 CallFailure.safeRemote(message instanceof String ? (String) message : null, code)));
           } else if (response != null && response.get("result") instanceof Map) {
-            Object state = ((Map<?, ?>) response.get("result")).get("state");
+            Map<?,?> result=(Map<?,?>)response.get("result");
+            Map<String,Object> summary=new LinkedHashMap<>();
+            Object status=result.get("statusCode"), ack=result.get("rpAck");
+            if(status instanceof Number && ((Number)status).intValue()>=100 && ((Number)status).intValue()<=699) summary.put("statusCode",status);
+            if(ack instanceof Boolean) summary.put("rpAck",ack);
+            if(!summary.isEmpty()) safeResponse.put("result",summary);
+            Object state = result.get("state");
             if (state instanceof String && Arrays.asList("IDLE","DIALING","CONNECTING","RINGING","IN_CALL","ENDED").contains(state))
               safeResponse.put("result", map("state", state));
           }

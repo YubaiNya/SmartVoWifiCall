@@ -3,6 +3,7 @@ package rpc
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,6 +46,12 @@ type Handler interface {
 // Reconnecter is optionally implemented by Handler to support fast network-change tunnel reconnect.
 type Reconnecter interface {
 	Reconnect() map[string]any
+}
+
+type SMSPDUHandler interface {
+	SendSMSPDU(context.Context, string, []byte) (map[string]any, error)
+	PendingSMS() (map[string]any, error)
+	AcknowledgeSMS(string, int, []byte) (map[string]any, error)
 }
 
 type LogAcknowledger interface {
@@ -347,6 +354,35 @@ func (s *Server) dispatch(method string, params map[string]any) (map[string]any,
 			return nil, &RPCError{Code: 2001, Message: "CALL_ID_REQUIRED"}
 		}
 		return s.handler.AudioStop(s.ctx, callID)
+	case "sendSmsPdu", "acknowledgeSms", "getPendingSms":
+		h, ok := s.handler.(SMSPDUHandler)
+		if !ok {
+			return nil, &RPCError{Code: 400, Message: "SMS_PDU_UNSUPPORTED"}
+		}
+		if method == "getPendingSms" {
+			return h.PendingSMS()
+		}
+		encoded, _ := params["pdu"].(string)
+		if len(encoded) > 512 {
+			return nil, &RPCError{Code: 400, Message: "SMS_PDU_INVALID"}
+		}
+		pdu, err := base64.StdEncoding.Strict().DecodeString(encoded)
+		if err != nil || len(pdu) > 232 {
+			return nil, &RPCError{Code: 400, Message: "SMS_PDU_INVALID"}
+		}
+		if method == "sendSmsPdu" {
+			sc, _ := params["smsc"].(string)
+			if len(sc) > 128 {
+				return nil, &RPCError{Code: 400, Message: "SMS_SMSC_INVALID"}
+			}
+			return h.SendSMSPDU(s.ctx, sc, pdu)
+		}
+		id, _ := params["smsId"].(string)
+		result, valid := asInt64(params["result"])
+		if len(id) != 64 || !valid || result < 1 || result > 4 {
+			return nil, &RPCError{Code: 400, Message: "SMS_ACK_INVALID"}
+		}
+		return h.AcknowledgeSMS(id, int(result), pdu)
 	case "sendSms":
 		number, _ := params["number"].(string)
 		text, _ := params["text"].(string)

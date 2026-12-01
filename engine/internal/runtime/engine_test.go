@@ -55,6 +55,7 @@ func TestEndToEndNativeEngineStack(t *testing.T) {
 		IMSRealm:  "ims.mnc003.mcc454.3gppnetwork.org",
 		DNS:       "1.1.1.1",
 		IMSI:      "454030000000001",
+		SMSC:      "+447700900000",
 		IMEI:      "351234567890123",
 		EPDGAddr:  pc.LocalAddr().String(),
 	}
@@ -302,6 +303,13 @@ func runMockNetwork(t *testing.T, pc *net.UDPConn, cfg *config.Config, serverSim
 					reply(200, "OK", nil, ans, "application/sdp")
 				case "BYE", "MESSAGE", "CANCEL":
 					reply(200, "OK", nil, nil, "")
+					if req.Method == "MESSAGE" && len(req.Body) > 1 && req.Body[0] == 0 {
+						report := &sip.Message{Method: "MESSAGE", RequestURI: req.GetHeader("From"), Body: []byte{3, req.Body[1]}}
+						for _, h := range []sip.HeaderKV{{Name: "Via", Value: "SIP/2.0/UDP 10.88.0.1;branch=z9hG4bK-report"}, {Name: "From", Value: "<sip:gateway@ims.example>"}, {Name: "To", Value: req.GetHeader("From")}, {Name: "Call-ID", Value: "mock-report"}, {Name: "CSeq", Value: "1 MESSAGE"}, {Name: "Content-Type", Value: "application/vnd.3gpp.sms"}, {Name: "In-Reply-To", Value: req.GetHeader("Call-ID")}} {
+							report.AddHeader(h.Name, h.Value)
+						}
+						_ = sipSock.WriteTo(pkt.SrcIP, pkt.SrcPort, report.Encode())
+					}
 				}
 			}
 		}()

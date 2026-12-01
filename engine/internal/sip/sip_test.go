@@ -60,8 +60,8 @@ func TestSMSRPDataRoundTrip(t *testing.T) {
 	tpdu.WriteByte(12)   // 12 digits
 	tpdu.WriteByte(0x91) // International
 	tpdu.Write(packSemiOctets("447700900123"))
-	tpdu.WriteByte(0x00) // PID
-	tpdu.WriteByte(0x00) // GSM 7-bit
+	tpdu.WriteByte(0x00)                                         // PID
+	tpdu.WriteByte(0x00)                                         // GSM 7-bit
 	tpdu.Write([]byte{0x62, 0x11, 0x42, 0x21, 0x00, 0x00, 0x00}) // SCTS
 	tpdu.WriteByte(byte(len(text)))
 	tpdu.Write(packGSM7([]byte(text)))
@@ -106,6 +106,7 @@ func TestFullIMSSIPRegisterCallAndSMSOverESP(t *testing.T) {
 		IMPI:     "454030000000001@ims.mnc003.mcc454.3gppnetwork.org",
 		IMPU:     "sip:454030000000001@ims.mnc003.mcc454.3gppnetwork.org",
 		Slot:     1,
+		SMSC:     "+447700900000",
 		ICCID:    "8985203000000000001",
 		SimAuth:  sim,
 		OnEvent: func(name string, data map[string]any) {
@@ -186,6 +187,12 @@ func TestFullIMSSIPRegisterCallAndSMSOverESP(t *testing.T) {
 				reply(200, "OK", nil, ansSDP, "application/sdp")
 			case "BYE", "MESSAGE":
 				reply(200, "OK", nil, nil, "")
+				if req.Method == "MESSAGE" && len(req.Body) > 1 && req.Body[0] == 0 {
+					rp := smsTestRequest()
+					rp.Body = []byte{3, req.Body[1]}
+					rp.AddHeader("In-Reply-To", req.GetHeader("Call-ID"))
+					_ = pcscfSock.WriteTo(pkt.SrcIP, pkt.SrcPort, rp.Encode())
+				}
 			}
 		}
 	}()
@@ -258,7 +265,7 @@ func TestFullIMSSIPRegisterCallAndSMSOverESP(t *testing.T) {
 	gotSMS := lastSMS
 	inID := incomingID
 	evMu.Unlock()
-	if gotSMS == nil || gotSMS["text"] != "OK" || gotSMS["number"] != "+85291234567" {
+	if gotSMS == nil || gotSMS["pdu"] != base64.StdEncoding.EncodeToString(append([]byte{0}, tpdu.Bytes()...)) {
 		t.Fatalf("expected smsReceived event, got %+v", gotSMS)
 	}
 	if inID == "" {

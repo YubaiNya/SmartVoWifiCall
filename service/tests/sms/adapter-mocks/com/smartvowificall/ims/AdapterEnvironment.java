@@ -16,7 +16,9 @@ final class RuntimeController {
     final Executor binderExecutor = Runnable::run;
     volatile boolean allowed = true;
     Binding binding = new Binding("SIM-A");
+    void smsDiagnostic(int slot,String stage,String code) {}
     boolean billable() { return allowed; }
+    String readSmsc(Binding b) { return "+447700900000"; }
     boolean billable(int slot) { return slot == 0 && allowed; }
     static final class Binding {
         final Sim sim;
@@ -27,16 +29,20 @@ final class RuntimeController {
     static final class Sim { final Policy policy; Sim(String key) { policy = new Policy(key); } }
     static final class Policy { final String simKey; Policy(String key) { simKey = key; } }
     static final class Engine {
-        int calls;
-        String number, text;
-        boolean reject;
+        int calls, acknowledgements, lastResult;
+        String centre,lastId;
+        byte[] pdu,report;
+        boolean reject, sipOnly;
         RuntimeException failure;
-        Map<String, Object> sendSmsText(String number, String text) {
-            calls++; this.number = number; this.text = text;
-            if (failure != null) throw failure;
-            Map<String, Object> response = new HashMap<>();
-            response.put("statusCode", reject ? 500 : 202);
-            return response;
+        List<Map<String,Object>> pending=new ArrayList<>();
+        Map<String,Object> getPendingSms() {Map<String,Object> r=new HashMap<>();r.put("messages",pending);return r;}
+        Map<String,Object> sendSmsPdu(String sc,byte[] bytes) {
+            calls++;centre=sc;pdu=bytes.clone();if(failure!=null)throw failure;
+            Map<String,Object> r=new HashMap<>();r.put("statusCode",202);r.put("rpAck",!reject&&!sipOnly);return r;
+        }
+        Map<String,Object> acknowledgeSms(String id,int result,byte[] bytes) {
+            acknowledgements++;lastId=id;lastResult=result;report=bytes.clone();
+            return Collections.singletonMap("ok",true);
         }
     }
 }

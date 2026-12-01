@@ -65,6 +65,18 @@ public final class RootIdentityMain {
       String mode = args == null || args.length == 0 ? "snapshot" : args[0];
       if (mode.equals("snapshot") && args.length <= 1)
         output = snapshot(rootContext());
+      else if(mode.equals("smsc-read") && args.length==3) {
+        Context context=rootContext();int sub=nonNegativeInt(args[1]),slot=nonNegativeInt(args[2]);
+        Identity before=requireCurrentIdentity(context,sub,slot);
+        Object binder=Class.forName("android.os.ServiceManager").getMethod("getService",String.class).invoke(null,"isms");
+        Class<?> api=Class.forName("com.android.internal.telephony.ISms");
+        Object sms=Class.forName("com.android.internal.telephony.ISms$Stub").getMethod("asInterface",IBinder.class).invoke(null,binder);
+        Object value=api.getMethod("getSmscAddressFromIccEfForSubscriber",int.class,String.class).invoke(sms,sub,context.getOpPackageName());
+        if(!before.iccid.equals(requireCurrentIdentity(context,sub,slot).iccid))throw new Failure("SUBSCRIPTION_CHANGED");
+        String centre=com.smartvowificall.ims.sms.SmsServiceCentre.normalize(value instanceof String?(String)value:null);
+        if(!centre.matches("\\+?[0-9]{3,20}"))throw new Failure("SMS_SMSC_UNAVAILABLE");
+        output=new JSONObject().put("ok",true).put("smsc",centre);
+      }
       else if (mode.equals("install-check") && args.length == 1) {
         JSONObject current = snapshot(rootContext());
         boolean idle = current.optBoolean("callStateKnown", false)

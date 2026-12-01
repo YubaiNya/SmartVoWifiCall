@@ -21,22 +21,23 @@ import (
 
 // ClientConfig configures the 3GPP TS 24.229 IMS SIP UA running inside the IPsec ESP tunnel.
 type ClientConfig struct {
-	Tunnel       *ipsec.Tunnel
-	PCSCF        net.IP
-	PCSCFPort    uint16
-	IMSRealm     string
-	IMPI         string
-	IMPU         string
-	Slot         int
-	ICCID        string
-	SMSC         string
-	SimAuth      simauth.Provider
-	IncludeAMR   bool
-	RequireIPSec bool
-	Logger       *diag.Logger
-	OnEvent      func(name string, data map[string]any)
-	OnMediaStart func(callID string, localRTPPort uint16, remote *MediaAnswer)
-	OnMediaStop  func(callID string)
+	Tunnel         *ipsec.Tunnel
+	PCSCF          net.IP
+	PCSCFPort      uint16
+	IMSRealm       string
+	IMPI           string
+	IMPU           string
+	Slot           int
+	ICCID          string
+	SMSC           string
+	SMSReceiptPath string
+	SimAuth        simauth.Provider
+	IncludeAMR     bool
+	RequireIPSec   bool
+	Logger         *diag.Logger
+	OnEvent        func(name string, data map[string]any)
+	OnMediaStart   func(callID string, localRTPPort uint16, remote *MediaAnswer)
+	OnMediaStop    func(callID string)
 }
 
 type callDialog struct {
@@ -75,27 +76,32 @@ type Client struct {
 	security      *imsSecurity
 	protectedPort atomic.Uint32
 
-	mu                  sync.Mutex
-	registered          bool
-	registeredUntil     time.Time
-	refreshAt           time.Time
-	expiryKnown         bool
-	recovering          bool
-	regState            string
-	regCallID           string
-	regCSeq             int
-	associatedURI       string
-	serviceRoute        string
-	epoch               string
-	revision            int64
-	activeCall          *callDialog
-	lastCallTermination map[string]any
-	pendingTx           map[string]*clientTransaction // branch plus validated CSeq/method and Call-ID
-	rpRef               atomic.Uint32
-	cseq                atomic.Uint32
-	closed              bool
-	stopCh              chan struct{}
-	wg                  sync.WaitGroup
+	mu                    sync.Mutex
+	registered            bool
+	registeredUntil       time.Time
+	refreshAt             time.Time
+	expiryKnown           bool
+	recovering            bool
+	regState              string
+	regCallID             string
+	regCSeq               int
+	associatedURI         string
+	serviceRoute          string
+	epoch                 string
+	revision              int64
+	activeCall            *callDialog
+	lastCallTermination   map[string]any
+	pendingTx             map[string]*clientTransaction // branch plus validated CSeq/method and Call-ID
+	rpRef                 atomic.Uint32
+	cseq                  atomic.Uint32
+	inviteResponseTimeout time.Duration
+	smsReceived           map[string]*smsDelivery
+	smsSent               map[byte]*smsSubmission
+	smsRefUntil           map[byte]time.Time
+	smsReceipts           map[string]int64
+	closed                bool
+	stopCh                chan struct{}
+	wg                    sync.WaitGroup
 }
 
 func NewClient(cfg ClientConfig) (*Client, error) {
@@ -125,6 +131,8 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		stopCh:    make(chan struct{}),
 	}
 	c.cseq.Store(1)
+	c.inviteResponseTimeout = 32 * time.Second
+	c.loadSMSReceipts()
 	if cfg.RequireIPSec {
 		if err := c.prepareSecurity(); err != nil {
 			sock.Close()
@@ -367,6 +375,12 @@ func (c *Client) setRegState(st string, reg bool) {
 
 // Dial initiates an outgoing IMS voice call via SIP INVITE with SDP offer.
 func (c *Client) Dial(ctx context.Context, recipient string) (map[string]any, error) {
+	ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	defer cancel()
+	reqURI, targetErr := dialTarget(recipient, c.cfg.IMSRealm)
+	if targetErr != nil {
+		return nil, targetErr
+	}
 	c.mu.Lock()
 	if !c.registered || c.closed || c.recovering || (!c.registeredUntil.IsZero() && !time.Now().Before(c.registeredUntil)) {
 		c.mu.Unlock()
@@ -377,7 +391,7 @@ func (c *Client) Dial(ctx context.Context, recipient string) (map[string]any, er
 		return nil, errors.New("CALL_ALREADY_ACTIVE")
 	}
 	callID := "call-" + randHex(6)
-	sipCID := randHex(10) + "@" + c.localIP.String()
+	sipCID := randHex(16)
 	branch := "z9hG4bK" + randHex(8)
 	cseq := int(c.cseq.Add(1))
 	localTag := randHex(6)
@@ -387,10 +401,6 @@ func (c *Client) Dial(ctx context.Context, recipient string) (map[string]any, er
 	}
 	rtpPort := uint16(40000 + (cseq%1000)*2)
 	peer := strings.TrimPrefix(recipient, "tel:")
-	reqURI := recipient
-	if !strings.HasPrefix(reqURI, "tel:") && !strings.HasPrefix(reqURI, "sip:") {
-		reqURI = "tel:" + reqURI
-	}
 
 	dlg := &callDialog{
 		id:           callID,
@@ -421,20 +431,22 @@ func (c *Client) Dial(ctx context.Context, recipient string) (map[string]any, er
 		SessionID:  uint64(time.Now().Unix()),
 		IncludeAMR: c.cfg.IncludeAMR,
 	})
-	inv := &Message{Method: "INVITE", RequestURI: reqURI, Body: sdp}
+	inv := &Message{Method: "INVITE", RequestURI: reqURI, Body: sdp, CompactHeaders: true}
 	inv.AddHeader("Via", dlg.inviteVia)
 	inv.AddHeader("Max-Forwards", "70")
 	inv.AddHeader("From", dlg.inviteFrom)
 	inv.AddHeader("To", fmt.Sprintf("<%s>", reqURI))
 	inv.AddHeader("Call-ID", sipCID)
 	inv.AddHeader("CSeq", fmt.Sprintf("%d INVITE", cseq))
-	inv.AddHeader("Contact", c.contactURI())
+	inv.AddHeader("Contact", c.contactURI()+mmtelFeature+";audio")
+	inv.AddHeader("P-Preferred-Identity", "<"+fromURI+">")
+	inv.AddHeader("P-Preferred-Service", mmtelService)
+	inv.AddHeader("Accept-Contact", "*"+mmtelFeature)
 	if sr := dlg.inviteRoute; sr != "" {
 		inv.AddHeader("Route", sr)
 	}
 	inv.AddHeader("Supported", "100rel")
 	inv.AddHeader("Content-Type", "application/sdp")
-	inv.AddHeader("Allow", "INVITE, ACK, CANCEL, BYE, PRACK, UPDATE, MESSAGE")
 
 	txCh := c.registerTx(branch, inv)
 	defer c.unregisterTx(branch)
@@ -448,6 +460,8 @@ func (c *Client) Dial(ctx context.Context, recipient string) (map[string]any, er
 	retransTimer := time.NewTimer(retransDelay)
 	defer retransTimer.Stop()
 	gotResponse := false
+	responseTimer := time.NewTimer(c.inviteResponseTimeout)
+	defer responseTimer.Stop()
 
 	for {
 		var retransC <-chan time.Time
@@ -455,6 +469,11 @@ func (c *Client) Dial(ctx context.Context, recipient string) (map[string]any, er
 			retransC = retransTimer.C
 		}
 		select {
+		case <-responseTimer.C:
+			if !gotResponse {
+				c.endDialog(dlg, "SIP_TX_TIMEOUT")
+				return nil, errors.New("SIP_TX_TIMEOUT")
+			}
 		case <-retransC:
 			if err := c.sendSIP(inv); err != nil {
 				c.endDialog(dlg, "SEND_FAILED")
@@ -466,6 +485,7 @@ func (c *Client) Dial(ctx context.Context, recipient string) (map[string]any, er
 			retransTimer.Reset(retransDelay)
 		case resp := <-txCh:
 			gotResponse = true
+			responseTimer.Stop()
 			if resp.StatusCode >= 100 && resp.StatusCode < 200 {
 				if resp.StatusCode == 180 || resp.StatusCode == 183 {
 					var earlyAns *MediaAnswer
@@ -695,38 +715,11 @@ func (c *Client) Hangup(ctx context.Context, callID string) (map[string]any, err
 
 // SendSMS sends an outbound 3GPP SMS-SUBMIT wrapped in RP-DATA over SIP MESSAGE.
 func (c *Client) SendSMS(ctx context.Context, number, text string) (map[string]any, error) {
-	if !c.Registered() {
-		return nil, errors.New("IMS_NOT_REGISTERED")
-	}
-	rpRef := byte(c.rpRef.Add(1))
-	body, err := EncodeRPDataSubmit(rpRef, c.cfg.SMSC, number, text)
+	tp, err := encodeSMSSubmitTPDU(0, number, text)
 	if err != nil {
 		return nil, err
 	}
-	branch := "z9hG4bK" + randHex(8)
-	cseq := int(c.cseq.Add(1))
-	smsID := "sms-" + randHex(6)
-	reqURI := "sip:" + c.cfg.IMSRealm
-	msg := &Message{Method: "MESSAGE", RequestURI: reqURI, Body: body}
-	msg.AddHeader("Via", fmt.Sprintf("SIP/2.0/UDP %s;branch=%s;rport", net.JoinHostPort(c.localIP.String(), strconv.Itoa(int(c.localPort()))), branch))
-	msg.AddHeader("Max-Forwards", "70")
-	msg.AddHeader("From", fmt.Sprintf("<%s>;tag=%s", c.effectiveFromURI(), randHex(6)))
-	msg.AddHeader("To", fmt.Sprintf("<%s>", reqURI))
-	msg.AddHeader("Call-ID", smsID+"@"+c.localIP.String())
-	msg.AddHeader("CSeq", fmt.Sprintf("%d MESSAGE", cseq))
-	if sr := c.effectiveServiceRoute(); sr != "" {
-		msg.AddHeader("Route", sr)
-	}
-	msg.AddHeader("Content-Type", "application/vnd.3gpp.sms")
-
-	resp, err := c.sendRequestWaitFinal(ctx, branch, msg)
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{
-		"statusCode": resp.StatusCode,
-		"smsId":      smsID,
-	}, nil
+	return c.SendSMSPDU(ctx, c.cfg.SMSC, tp)
 }
 
 func (c *Client) rxLoop() {
@@ -820,41 +813,11 @@ func (c *Client) handleIncomingRequest(req *Message) {
 		}
 
 	case "MESSAGE":
-		_ = c.sendSIP(c.buildReply(req, 200, "OK", randHex(6), nil, ""))
-		if strings.Contains(strings.ToLower(req.GetHeader("Content-Type")), "3gpp.sms") {
-			sms, err := DecodeRPDataDeliver(req.Body)
-			if err == nil {
-				// Send RP-ACK back to network
-				c.sendRPAck(sms.RPMessageRef)
-				if c.cfg.OnEvent != nil {
-					c.cfg.OnEvent("smsReceived", map[string]any{
-						"smsId":     "sms-" + randHex(6),
-						"number":    sms.Sender,
-						"text":      sms.Text,
-						"timestamp": sms.Timestamp.UnixMilli(),
-					})
-				}
-			}
-		}
+		c.handleSMS(req)
 
 	case "OPTIONS":
 		_ = c.sendSIP(c.buildReply(req, 200, "OK", randHex(6), nil, ""))
 	}
-}
-
-func (c *Client) sendRPAck(rpRef byte) {
-	branch := "z9hG4bK" + randHex(8)
-	cseq := int(c.cseq.Add(1))
-	reqURI := "sip:" + c.cfg.IMSRealm
-	ack := &Message{Method: "MESSAGE", RequestURI: reqURI, Body: EncodeRPAck(rpRef)}
-	ack.AddHeader("Via", fmt.Sprintf("SIP/2.0/UDP %s;branch=%s;rport", net.JoinHostPort(c.localIP.String(), strconv.Itoa(int(c.localPort()))), branch))
-	ack.AddHeader("Max-Forwards", "70")
-	ack.AddHeader("From", fmt.Sprintf("<%s>;tag=%s", c.cfg.IMPU, randHex(6)))
-	ack.AddHeader("To", fmt.Sprintf("<%s>", reqURI))
-	ack.AddHeader("Call-ID", "rpack-"+randHex(6)+"@"+c.localIP.String())
-	ack.AddHeader("CSeq", fmt.Sprintf("%d MESSAGE", cseq))
-	ack.AddHeader("Content-Type", "application/vnd.3gpp.sms")
-	_ = c.sendSIP(ack)
 }
 
 func (c *Client) sendPRACK(dlg *callDialog, prov *Message) {
@@ -922,7 +885,9 @@ func (c *Client) buildReply(req *Message, code int, reason, localTag string, bod
 	r.AddHeader("To", to)
 	r.AddHeader("Call-ID", req.GetHeader("Call-ID"))
 	r.AddHeader("CSeq", req.GetHeader("CSeq"))
-	r.AddHeader("Contact", c.contactURI())
+	if req.Method == "INVITE" {
+		r.AddHeader("Contact", c.contactURI())
+	}
 	if contentType != "" {
 		r.AddHeader("Content-Type", contentType)
 	}

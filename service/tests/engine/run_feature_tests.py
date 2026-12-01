@@ -72,7 +72,7 @@ final class RuntimeController {
  boolean allowBillable=true,radioAvailable=true,failRadioRead;int radioChecks;boolean billable(){return allowBillable;}boolean billable(int slot){return allowBillable;}boolean radioReady(Binding b){return radioAvailable;}void verifyRadioOff(Binding b)throws Exception{radioChecks++;if(!radioAvailable||failRadioRead)throw new Exception("CELLULAR_RADIO_NOT_OFF");} void kick(){} void onCallEndedRefreshOverride(Binding b){} static ImsReasonInfo reason(int c){return new ImsReasonInfo(c,0,"");}
  static final class Binding{final EngineSession engine;final RootSupervisor.Sim sim;volatile boolean registered=true,callActive,reported;Binding(EngineSession e,RootSupervisor.Sim s){engine=e;sim=s;}}
 }''',
- 'com/smartvowificall/ims/NewSms.java': '''package com.smartvowificall.ims;import java.util.*;import android.telephony.ims.stub.ImsSmsImplBase;final class NewSms extends ImsSmsImplBase{NewSms(NewMmTelFeature f){}void received(Map<String,Object> e){}}'''
+ 'com/smartvowificall/ims/NewSms.java': '''package com.smartvowificall.ims;import java.util.*;import android.telephony.ims.stub.ImsSmsImplBase;final class NewSms extends ImsSmsImplBase{NewSms(NewMmTelFeature f){}void received(Map<String,Object> e){}void registrationChanged(boolean value){}}'''
 })
 stubs['android/telephony/ims/stub/ImsCallSessionImplBase.java'] = stubs['android/telephony/ims/stub/ImsCallSessionImplBase.java'].replace(
     'public class ImsCallSessionImplBase {', 'public class ImsCallSessionImplBase {public void setListener(android.telephony.ims.ImsCallSessionListener l){}')

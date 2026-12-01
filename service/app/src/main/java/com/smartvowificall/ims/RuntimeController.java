@@ -184,6 +184,13 @@ final class RuntimeController {
     if (!node.equals(prefs.getString(key, "")))
       prefs.edit().putString(key, node).commit();
   }
+  void smsDiagnostic(int slot,String stage,String code) {
+    events.record("I","sms","slot="+slot+" stage="+stage+" code="+code);
+  }
+  String readSmsc(Binding binding) throws Exception {
+    if(bindings.get(binding.sim.policy.slotId)!=binding)throw new java.io.IOException("SMS_BINDING_CHANGED");
+    return root.readSmsc(binding.sim);
+  }
   void retryNow() {
     policyWorker.execute(() -> {
       if (enabled()) {

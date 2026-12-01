@@ -328,15 +328,21 @@ func (e *Engine) connectOnce() error {
 	e.observe(behavior.IMSRegistering, "SIP_REGISTER_STARTED")
 
 	sipCli, err := sip.NewClient(sip.ClientConfig{
-		Tunnel:       ikeCli.Tunnel(),
-		PCSCF:        cfgRes.PCSCF[0],
-		PCSCFPort:    e.opts.PCSCFPort,
-		IMSRealm:     e.opts.Config.IMSRealm,
-		IMPI:         e.opts.Config.EffectiveIMPI(),
-		IMPU:         e.opts.Config.EffectiveIMPU(),
-		Slot:         e.opts.Config.Slot,
-		ICCID:        e.opts.Config.ICCID,
-		SMSC:         e.opts.Config.SMSC,
+		Tunnel:    ikeCli.Tunnel(),
+		PCSCF:     cfgRes.PCSCF[0],
+		PCSCFPort: e.opts.PCSCFPort,
+		IMSRealm:  e.opts.Config.IMSRealm,
+		IMPI:      e.opts.Config.EffectiveIMPI(),
+		IMPU:      e.opts.Config.EffectiveIMPU(),
+		Slot:      e.opts.Config.Slot,
+		ICCID:     e.opts.Config.ICCID,
+		SMSC:      e.opts.Config.SMSC,
+		SMSReceiptPath: func() string {
+			if e.opts.LogDir == "" {
+				return ""
+			}
+			return filepath.Join(e.opts.LogDir, "sms-receipts.json")
+		}(),
 		SimAuth:      e.simAuth,
 		IncludeAMR:   media.HasAMRSupport(),
 		RequireIPSec: hint.RequireIMSIPSec,
@@ -564,6 +570,10 @@ func (e *Engine) GetStatus() map[string]any {
 	ims := e.imsState
 	state := e.behavior.Snapshot(time.Now())
 	expiryKnown := false
+	var packetDiagnostics map[string]uint64
+	if e.ikeClient != nil && e.ikeClient.Tunnel() != nil {
+		packetDiagnostics = e.ikeClient.Tunnel().Diagnostics()
+	}
 	var lastCallTermination map[string]any
 	if sc := e.sipClient; sc != nil {
 		lastCallTermination = sc.LastCallTermination()
@@ -588,6 +598,7 @@ func (e *Engine) GetStatus() map[string]any {
 		"behavior":                state,
 		"registrationExpiryKnown": expiryKnown,
 		"lastCallTermination":     lastCallTermination,
+		"packetDiagnostics":       packetDiagnostics,
 	}
 }
 
@@ -749,4 +760,29 @@ func (e *Engine) requireSIP() *sip.Client {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.sipClient
+}
+
+func (e *Engine) SendSMSPDU(ctx context.Context, smsc string, tpdu []byte) (map[string]any, error) {
+	sc := e.requireSIP()
+	if sc == nil {
+		return nil, &rpc.RPCError{Code: 2002, Message: "IMS_NOT_REGISTERED"}
+	}
+	return sc.SendSMSPDU(ctx, smsc, tpdu)
+}
+func (e *Engine) PendingSMS() (map[string]any, error) {
+	sc := e.requireSIP()
+	if sc == nil {
+		return map[string]any{"messages": []any{}}, nil
+	}
+	return map[string]any{"messages": sc.PendingSMS()}, nil
+}
+func (e *Engine) AcknowledgeSMS(id string, result int, pdu []byte) (map[string]any, error) {
+	sc := e.requireSIP()
+	if sc == nil {
+		return nil, &rpc.RPCError{Code: 2002, Message: "IMS_NOT_REGISTERED"}
+	}
+	if err := sc.AcknowledgeSMS(id, result, pdu); err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true}, nil
 }

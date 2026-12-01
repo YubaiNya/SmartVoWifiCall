@@ -106,7 +106,7 @@ SDK = Path(os.environ.get("VOWIFI_ANDROID_SDK", r"D:\Android\Sdk"))
 ANDROID = SDK / "platforms/android-36/android.jar"
 ANDROID_OUT = HERE / ".android-build"
 ANDROID_OUT.mkdir(exist_ok=True)
-android_sources = [SOURCE / "network/InterfaceInventory.java", SOURCE / "root/RootIdentityMain.java", SOURCE / "root/LpaSlotLock.java", SOURCE / "root/SimCredentials.java",
+android_sources = [SOURCE / "network/InterfaceInventory.java", SOURCE / "root/RootIdentityMain.java", SOURCE / "root/LpaSlotLock.java", SOURCE / "root/SimCredentials.java", SOURCE / "sms/SmsServiceCentre.java",
                    SOURCE / "policy/ExclusiveRadio.java", SOURCE / "policy/ChipsetStrategy.java", SOURCE / "clash/ClashConfig.java", HERE / "RootIdentityValidationTest.java"]
 # Match app/build.gradle.kts: system APIs must precede the public SDK stubs.
 classpath = os.pathsep.join([str(ROOT / "deps/android-system.jar"), str(ANDROID)])

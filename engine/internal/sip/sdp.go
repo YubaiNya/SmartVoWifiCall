@@ -33,7 +33,7 @@ func BuildSDP(o MediaOffer) []byte {
 		family = "IP6"
 	}
 	fmt.Fprintf(&sb, "o=- %d %d IN %s %s\r\n", o.SessionID, o.SessionID, family, ip)
-	fmt.Fprintf(&sb, "s=SmartVoWifiCall\r\n")
+	fmt.Fprintf(&sb, "s=-\r\n")
 	fmt.Fprintf(&sb, "c=IN %s %s\r\n", family, ip)
 	fmt.Fprintf(&sb, "t=0 0\r\n")
 	if o.IncludeAMR {
@@ -45,13 +45,12 @@ func BuildSDP(o MediaOffer) []byte {
 	} else {
 		fmt.Fprintf(&sb, "m=audio %d RTP/AVP 0 8 101\r\n", o.LocalPort)
 	}
-	fmt.Fprintf(&sb, "a=rtpmap:0 PCMU/8000\r\n")
-	fmt.Fprintf(&sb, "a=rtpmap:8 PCMA/8000\r\n")
+
 	fmt.Fprintf(&sb, "a=rtpmap:101 telephone-event/8000\r\n")
 	fmt.Fprintf(&sb, "a=fmtp:101 0-15\r\n")
 	fmt.Fprintf(&sb, "a=ptime:20\r\n")
-	fmt.Fprintf(&sb, "a=maxptime:40\r\n")
-	fmt.Fprintf(&sb, "a=sendrecv\r\n")
+
+	// sendrecv is the SDP default.
 	return []byte(sb.String())
 }
 

@@ -60,10 +60,13 @@ func (c *Client) traceCallMessage(direction string, m *Message) {
 	row := map[string]any{"protocol": "sip", "stage": "call_signaling", "slot": c.cfg.Slot,
 		"session": c.epoch, "direction": direction, "method": method, "status": m.StatusCode,
 		"dialog": c.traceID(m.GetHeader("Call-ID")), "transaction": c.traceID(extractBranch(m.GetHeader("Via"))),
-		"cseqValid": valid, "cseq": seq, "bodyLength": len(m.Body), "reasonCauses": reasonCauses(m),
+		"wireBytes": len(m.Encode()), "cseqValid": valid, "cseq": seq, "bodyLength": len(m.Body), "reasonCauses": reasonCauses(m),
 		"authorizationPresent": m.GetHeader("Authorization") != "" || m.GetHeader("Proxy-Authorization") != "",
 		"contactPresent":       m.GetHeader("Contact") != "", "routeHeaders": len(m.GetAllHeaders("Route")),
-		"recordRouteHeaders": len(m.GetAllHeaders("Record-Route"))}
+		"recordRouteHeaders":       len(m.GetAllHeaders("Record-Route")),
+		"localPhoneContextPresent": strings.Contains(m.RequestURI, ";phone-context="),
+		"preferredServiceMmtel":    m.GetHeader("P-Preferred-Service") == mmtelService,
+		"preferredIdentityPresent": m.GetHeader("P-Preferred-Identity") != ""}
 	if m.IsResponse {
 		c.mu.Lock()
 		tx := c.pendingTx[extractBranch(m.GetHeader("Via"))]
@@ -99,6 +102,19 @@ func (c *Client) traceCallMessage(direction string, m *Message) {
 		preconditions := false
 		for _, line := range strings.Split(string(m.Body), "\n") {
 			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "m=audio ") {
+				fields := strings.Fields(line)
+				if len(fields) > 3 {
+					for _, pt := range fields[3:] {
+						if pt == "0" {
+							codecs["PCMU"] = true
+						}
+						if pt == "8" {
+							codecs["PCMA"] = true
+						}
+					}
+				}
+			}
 			if strings.HasPrefix(line, "a=rtpmap:") {
 				f := strings.Fields(line)
 				if len(f) == 2 {
@@ -137,7 +153,12 @@ func (c *Client) LastCallTermination() map[string]any {
 func (c *Client) callTermination(dlg *callDialog, reason string) map[string]any {
 	source := "LOCAL"
 	if strings.HasPrefix(reason, "SIP_") {
-		source = "NETWORK_RESPONSE"
+		if n, err := strconv.Atoi(strings.TrimPrefix(reason, "SIP_")); err == nil && n >= 300 && n <= 699 {
+			source = "NETWORK_RESPONSE"
+		}
+	}
+	if reason == "SIP_TX_TIMEOUT" {
+		source = "TIMEOUT"
 	}
 	if strings.HasPrefix(reason, "REMOTE_") {
 		source = "REMOTE_REQUEST"
