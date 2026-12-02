@@ -28,7 +28,7 @@ def method(name):
     return source[match.start():end]
 
 methods = "\n".join(method(name) for name in [
-    "isModemEnabledForSlot", "isSubRadioOn", "physicalRadioState", "radioState"])
+    "isModemEnabledForSlot", "isSubRadioOn", "physicalRadioState", "radioState", "radioOffConfirmed"])
 assert method("radioState"), "Production radio selector missing"
 harness = r'''
 import com.smartvowificall.ims.policy.*;
@@ -45,6 +45,13 @@ public final class RadioStateAdapterTest {
   }
   static final class Failure extends Exception { Failure(String code) { super(code); } }
   static final class Identity { int phoneId=1, slotId=1, subId=71; }
+  static String bootId="boot-a";
+  static String radioBootId(){return bootId;}
+  static final class JSONObject {
+    boolean confirmed;String savedBoot="";
+    boolean optBoolean(String key,boolean fallback){return confirmed;}
+    String optString(String key){return savedBoot;}
+  }
   static String currentLeaseRadioMethod(int slot) { return leaseMethod; }
   static Object binderCall(String service,String iface,String method,Class<?>[] types,Object[] args) throws Exception {
     if (method.equals("getRadioPowerState")) {
@@ -64,16 +71,27 @@ public final class RadioStateAdapterTest {
     throw new AssertionError("Unexpected Binder operation");
   }
   static final class Radio implements ExclusiveRadio.Backend {
-    boolean lease, restore;
+    boolean lease, restore, confirmed;
     public int state() throws Exception { return radioState(new Identity()); }
     public boolean hasLease() { return lease; }
-    public void saveLease(boolean on) { lease=true;restore=on; }
+    public void saveLease(boolean on) { lease=true;restore=on;confirmed=false; }
     public boolean restoreOn() { return restore; }
+    public boolean offConfirmed() { return confirmed; }
+    public void confirmOff() { confirmed=true; }
     public void power(boolean on) { writes++;physical=on?1:0; }
-    public void forget() { lease=false; }
+    public void forget() { lease=false;confirmed=false; }
   }
   static void require(boolean ok,String why) { if(!ok)throw new AssertionError(why); }
   public static void main(String[] args) throws Exception {
+    require(!radioOffConfirmed(null),"Absent lease cannot confirm OFF");
+    JSONObject journal=new JSONObject();journal.confirmed=true;
+    require(!radioOffConfirmed(journal),"Legacy lease needs a fresh physical OFF observation");
+    journal.savedBoot=bootId;
+    require(radioOffConfirmed(journal),"Same-boot confirmation must survive process restart");
+    bootId="boot-b";
+    require(!radioOffConfirmed(journal),"Device reboot must not look like an external ON conflict");
+    journal.savedBoot=bootId;journal.confirmed=false;
+    require(!radioOffConfirmed(journal),"Unconfirmed lease remains pending in current boot");
     Radio radio=new Radio();
     require(ExclusiveRadio.hold(radio),"Initial physical OFF must succeed");
     VoiceServiceOverride display=new VoiceServiceOverride();
@@ -119,3 +137,118 @@ with tempfile.TemporaryDirectory(prefix="radio-state-host-") as directory:
              APP/"policy/PolicyEngine.java",APP/"network/InterfaceSnapshot.java",APP/"network/TunEgress.java",test]
     subprocess.run([str(JAVA/"javac.exe"),"--release","8","-encoding","UTF-8","-d",str(build),*map(str,sources)],check=True)
     subprocess.run([str(JAVA/"java.exe"),"-cp",str(build),"RadioStateAdapterTest"],check=True,timeout=15)
+
+# Exercise the real supervisor boundary: a daemon error must reach the policy loop,
+# while an accepted asynchronous OFF request remains a normal pending result.
+supervisor = (APP / "RootSupervisor.java").read_text(encoding="utf-8")
+start = supervisor.index("  boolean holdRadio(Sim sim) throws Exception {")
+end = supervisor.index("\n  void verifyRadioOff", start)
+hold_method = supervisor[start:end]
+response_harness = r'''
+import java.io.IOException;
+import java.util.*;
+public final class RadioHoldResponseTest {
+  static final class JSONObject {
+    final Map<String,Object> values=new HashMap<>();
+    JSONObject put(String k,Object v){values.put(k,v);return this;}
+    boolean optBoolean(String k){return Boolean.TRUE.equals(values.get(k));}
+    String optString(String k,String fallback){return values.get(k) instanceof String?(String)values.get(k):fallback;}
+  }
+  static final class Policy {int subId=71,slotId=1;String simKey="synthetic",homePlmn="00101";}
+  static final class Sim {Policy policy=new Policy();}
+  final Map<Integer,String> radioLeaseMethods=new HashMap<>();
+  JSONObject response;
+  JSONObject identityCall(String... args){return response;}
+  static void require(boolean ok,String why){if(!ok)throw new AssertionError(why);}
+  public static void main(String[] args)throws Exception{
+    RadioHoldResponseTest adapter=new RadioHoldResponseTest(); Sim sim=new Sim();
+    for(String code:new String[]{"RADIO_CONTROL_OVERRIDDEN","CALL_ACTIVE","RADIO_STATE_UNKNOWN"}){
+      adapter.response=new JSONObject().put("ok",false).put("code",code);
+      try{adapter.holdRadio(sim);throw new AssertionError("Daemon error swallowed: "+code);}
+      catch(IOException expected){require(code.equals(expected.getMessage()),"Failure code lost");}
+    }
+    require(adapter.radioLeaseMethods.isEmpty(),"Rejected response mutated capability state");
+    adapter.response=new JSONObject().put("ok",true).put("radioOff",false).put("radioLeaseMethod","radio_sub");
+    require(!adapter.holdRadio(sim),"Pending RF change accepted as OFF");
+    adapter.response.put("radioOff",true);
+    require(adapter.holdRadio(sim),"Confirmed OFF rejected");
+    require("radio_sub".equals(adapter.radioLeaseMethods.get(1)),"Radio method lost");
+    System.out.println("PASS supervisor radio response propagation, pending and confirmed OFF");
+  }
+'''+hold_method+"\n}\n"
+with tempfile.TemporaryDirectory(prefix="radio-supervisor-host-") as directory:
+    build=pathlib.Path(directory)
+    test=build/"RadioHoldResponseTest.java";test.write_text(response_harness,encoding="utf-8")
+    subprocess.run([str(JAVA/"javac.exe"),"--release","8","-encoding","UTF-8","-d",str(build),str(test)],check=True)
+    subprocess.run([str(JAVA/"java.exe"),"-cp",str(build),"RadioHoldResponseTest"],check=True,timeout=15)
+
+# Run the controller's actual override handler with durable-store and cleanup faults.
+# This catches an unsafe throw through tick's outer deregistration handler during a call.
+controller = (APP / "RuntimeController.java").read_text(encoding="utf-8")
+start = controller.index("          try {\n            off = root.holdRadio(sim);")
+end = controller.index("          nextRadioOff.put(slotId, off);", start)
+pause_handler = controller[start:end]
+pause_harness = r'''
+import java.io.IOException;
+import java.util.*;
+import com.smartvowificall.ims.policy.FallbackPolicy;
+public final class RadioPauseControllerTest {
+  boolean paused,failCommit,failCleanup,dropped;
+  String status="";
+  final List<String> effects=new ArrayList<>();
+  final Map<Integer,Object> bindings=new HashMap<>(),applied=new HashMap<>(),
+      staleSlotSince=new HashMap<>(),lastSlotIdentity=new HashMap<>(),lastRebindNanos=new HashMap<>();
+  final Set<Integer> fallbackReleasedSlots=new HashSet<>();
+  final class Prefs {
+    Prefs edit(){return this;}
+    Prefs putBoolean(String key,boolean value){if(!key.equals("slot_enabled.0")||value)throw new AssertionError();return this;}
+    Prefs putString(String key,String value){if(!key.equals("radio_pause.0")||!value.equals("RADIO_CONTROL_OVERRIDDEN"))throw new AssertionError();return this;}
+    boolean commit(){effects.add("persist");if(failCommit)return false;paused=true;return true;}
+  }
+  final Prefs prefs=new Prefs();
+  static class Sim {}
+  final class Root {
+    boolean holdRadio(Sim sim)throws IOException{throw new IOException("RADIO_CONTROL_OVERRIDDEN");}
+    void releaseRadio(int slot){effects.add("release");}
+  }
+  final Root root=new Root();
+  final class Events {void record(String level,String category,String message){effects.add("event");}}
+  final Events events=new Events();
+  final class Fallback {void resetSlot(int slot){effects.add("reset");}}
+  final Fallback fallback=new Fallback();
+  void clearSlot(int slot,boolean keep,String reason)throws IOException{
+    if(keep||!paused)throw new AssertionError("Cleanup before durable pause");
+    effects.add("clear");if(failCleanup)throw new IOException("CLEANUP_FAILED");bindings.remove(slot);
+  }
+  void deregisterAndRestoreSlot(Sim sim){effects.add("restore");}
+  static String safeCode(Exception error){return error.getMessage();}
+  void tick(boolean calls){
+    try {
+      for(int slotId=0;slotId<1;slotId++){
+        Sim sim=new Sim();boolean off;
+'''+pause_handler+r'''
+      }
+    }catch(Exception error){dropped=true;}
+  }
+  static void require(boolean value,String why){if(!value)throw new AssertionError(why);}
+  public static void main(String[] args){
+    RadioPauseControllerTest busy=new RadioPauseControllerTest();busy.bindings.put(0,new Object());busy.tick(true);
+    require(!busy.dropped&&!busy.paused&&busy.effects.isEmpty()&&busy.bindings.size()==1,
+        "Active call must not reach cleanup or outer deregistration handler");
+    RadioPauseControllerTest idle=new RadioPauseControllerTest();idle.bindings.put(0,new Object());idle.tick(false);
+    require(idle.paused&&!idle.dropped&&idle.bindings.isEmpty(),"Idle conflict pauses the slot and cleans up");
+    require(idle.effects.equals(Arrays.asList("persist","event","clear","restore","release","reset")),"Pause must precede cleanup");
+    RadioPauseControllerTest store=new RadioPauseControllerTest();store.failCommit=true;store.tick(false);
+    require(store.dropped&&!store.paused&&store.effects.equals(Arrays.asList("persist")),"Storage failure must precede cleanup");
+    RadioPauseControllerTest cleanup=new RadioPauseControllerTest();cleanup.bindings.put(0,new Object());cleanup.failCleanup=true;cleanup.tick(false);
+    require(cleanup.dropped&&cleanup.paused&&!cleanup.effects.contains("release"),"Cleanup failure retains durable pause");
+    System.out.println("PASS controller radio override: active-call deferral, persistent pause, storage/cleanup failures");
+  }
+}
+'''
+with tempfile.TemporaryDirectory(prefix="radio-controller-host-") as directory:
+    build=pathlib.Path(directory)
+    test=build/"RadioPauseControllerTest.java";test.write_text(pause_harness,encoding="utf-8")
+    subprocess.run([str(JAVA/"javac.exe"),"--release","8","-encoding","UTF-8","-d",str(build),
+                    str(APP/"policy/FallbackPolicy.java"),str(test)],check=True)
+    subprocess.run([str(JAVA/"java.exe"),"-cp",str(build),"RadioPauseControllerTest"],check=True,timeout=15)

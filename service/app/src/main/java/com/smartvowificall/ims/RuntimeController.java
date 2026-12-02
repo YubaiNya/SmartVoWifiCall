@@ -106,9 +106,12 @@ final class RuntimeController {
   boolean slotEnabled(int slot) {
     return slot >= 0 && slot <= 7 && prefs.getBoolean("slot_enabled." + slot, false);
   }
+  String radioPauseReason(int slot) {
+    return prefs.getString("radio_pause." + slot, "");
+  }
   void setSlotEnabled(int slot, boolean v) {
     if (slot < 0 || slot > 7) return;
-    prefs.edit().putBoolean("slot_enabled." + slot, v).commit();
+    prefs.edit().putBoolean("slot_enabled." + slot, v).remove("radio_pause." + slot).commit();
     fallback.resetSlot(slot);
     fallbackReleasedSlots.remove(slot);
     staleSlotSince.remove(slot);
@@ -1376,7 +1379,32 @@ final class RuntimeController {
             continue;
           }
           fallbackReleasedSlots.remove(slotId);
-          boolean off = root.holdRadio(sim);
+          boolean off;
+          try {
+            off = root.holdRadio(sim);
+          } catch (Exception error) {
+            if (!FallbackPolicy.RADIO_CONTROL_OVERRIDDEN.equals(safeCode(error))) throw error;
+            // Releasing the provider/engine during an ongoing call would disconnect it.
+            if (calls) {
+              status = "无线电状态变化，通话结束后暂停自动控制";
+              return;
+            }
+            // Persist the pause before cleanup, so process recreation cannot restart the fight.
+            if (!prefs.edit().putBoolean("slot_enabled." + slotId, false)
+                    .putString("radio_pause." + slotId, FallbackPolicy.RADIO_CONTROL_OVERRIDDEN).commit())
+              throw new IOException("JOURNAL_WRITE_FAILED");
+            events.record("W", "radio", "slot " + slotId + " RADIO_CONTROL_OVERRIDDEN; automatic control paused");
+            if (bindings.containsKey(slotId) || applied.containsKey(slotId))
+              clearSlot(slotId, false, "RADIO_CONTROL_OVERRIDDEN");
+            deregisterAndRestoreSlot(sim);
+            root.releaseRadio(slotId);
+            fallback.resetSlot(slotId);
+            fallbackReleasedSlots.remove(slotId);
+            staleSlotSince.remove(slotId);
+            lastSlotIdentity.remove(slotId);
+            lastRebindNanos.remove(slotId);
+            continue;
+          }
           nextRadioOff.put(slotId, off);
           long now = System.nanoTime();
           Long previousRebind = lastRebindNanos.get(slotId);
@@ -1494,12 +1522,14 @@ final class RuntimeController {
       lastFullSyncSucceeded = true;
       maybeAutoUploadTelemetry(calls);
       long regCount = bindings.values().stream().filter(b -> b.registered).count();
+      long voiceCount = bindings.values().stream().filter(b -> voiceAvailable(b.slot())).count();
       long enabledSlots = snapshot.sims.stream().filter(s -> slotEnabled(s.policy.slotId)).count();
       boolean tunRequired = plan.decisions.stream().anyMatch(d -> d.reason == PolicyEngine.Reason.TUN_REQUIRED);
       boolean radioPending = radioOff.values().stream().anyMatch(value -> !value);
       status = enabled() ? (enabledSlots == 0 ? "总开关已开启 · 请开启卡槽开关"
-          : regCount >= 2 ? "双卡网络通话已就绪"
-          : regCount == 1 && fallbackReasons.isEmpty() ? "网络通话已就绪"
+          : voiceCount >= 2 ? "双卡网络通话已就绪"
+          : voiceCount == 1 && fallbackReasons.isEmpty() ? "网络通话已就绪"
+          : regCount > 0 && fallbackReasons.isEmpty() ? "IMS 已注册，语音能力未就绪"
           : !fallbackReasons.isEmpty()
               ? "已切回手机网络（" + FallbackPolicy.describe(fallbackReasons.values().iterator().next()) + "）"
           : radioPending ? "正在切换"
@@ -1546,6 +1576,12 @@ final class RuntimeController {
     if (sim == null) return false;
     NewMmTelFeature f = features.get(sim.policy.slotId);
     return f != null && f.subId == sim.policy.subId && f.simKey.equals(sim.policy.simKey);
+  }
+  boolean voiceAvailable(int slot) {
+    Binding b = bindings.get(slot);
+    NewMmTelFeature f = features.get(slot);
+    return b != null && b.registered && f != null && f.subId == b.sim.policy.subId
+        && f.simKey.equals(b.sim.policy.simKey) && f.voiceAvailable();
   }
   boolean bindingMatches(Binding b, RootSupervisor.Sim sim) {
     return b != null && sim != null && b.sim.policy.subId == sim.policy.subId
@@ -1903,7 +1939,9 @@ final class RuntimeController {
             .put("radioOff", Boolean.TRUE.equals(radioOff.get(s.policy.slotId)))
             .put("radioLeaseMethod", root.radioLeaseMethods.getOrDefault(s.policy.slotId, "UNKNOWN"))
             .put("featureAttached", featureMatches(s));
+        row.put("voiceAvailable", voiceAvailable(s.policy.slotId));
         String fb = fallbackReasons.get(s.policy.slotId);
+        if (fb == null && !radioPauseReason(s.policy.slotId).isEmpty()) fb = radioPauseReason(s.policy.slotId);
         if (fb != null) row.put("fallbackReason", fb);
         NewMmTelFeature feature = features.get(s.policy.slotId);
         if (feature != null) {

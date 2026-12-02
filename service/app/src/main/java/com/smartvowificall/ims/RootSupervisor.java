@@ -377,10 +377,12 @@ final class RootSupervisor {
   boolean holdRadio(Sim sim) throws Exception {
     JSONObject result = identityCall("radio-hold", String.valueOf(sim.policy.subId),
         String.valueOf(sim.policy.slotId), sim.policy.simKey, sim.policy.homePlmn);
+    if (!result.optBoolean("ok"))
+      throw new IOException(result.optString("code", "RADIO_HOLD_FAILED"));
     String method = result.optString("radioLeaseMethod", "UNKNOWN");
     radioLeaseMethods.put(sim.policy.slotId,
         "radio_sub".equals(method) || "modem".equals(method) ? method : "UNKNOWN");
-    return result.optBoolean("ok") && result.optBoolean("radioOff");
+    return result.optBoolean("radioOff");
   }
   void verifyRadioOff(Sim sim) throws Exception {
     JSONObject result = identityCall("radio-check", String.valueOf(sim.policy.subId),

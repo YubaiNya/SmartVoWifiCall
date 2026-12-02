@@ -39,7 +39,14 @@ public class ImsCallProfile {
  'android/telephony/ims/stub/ImsRegistrationImplBase.java': 'package android.telephony.ims.stub; public class ImsRegistrationImplBase {public static final int REGISTRATION_TECH_IWLAN=1;}',
  'android/telephony/ims/stub/ImsSmsImplBase.java': 'package android.telephony.ims.stub; public class ImsSmsImplBase {}',
  'android/telephony/ims/feature/CapabilityChangeRequest.java': '''package android.telephony.ims.feature; import java.util.*;
-public class CapabilityChangeRequest {public List<CapabilityPair> getCapabilitiesToDisable(){return Collections.emptyList();} public List<CapabilityPair> getCapabilitiesToEnable(){return Collections.emptyList();} public static class CapabilityPair {public int getRadioTech(){return 1;}public int getCapability(){return 1;}}}''',
+public class CapabilityChangeRequest {
+ private final List<CapabilityPair> disable=new ArrayList<>(),enable=new ArrayList<>();
+ public List<CapabilityPair> getCapabilitiesToDisable(){return disable;}
+ public List<CapabilityPair> getCapabilitiesToEnable(){return enable;}
+ public void addCapabilitiesToDisableForTech(int c,int t){disable.add(new CapabilityPair(c,t));}
+ public void addCapabilitiesToEnableForTech(int c,int t){enable.add(new CapabilityPair(c,t));}
+ public static class CapabilityPair {final int capability,tech;CapabilityPair(int c,int t){capability=c;tech=t;}public int getRadioTech(){return tech;}public int getCapability(){return capability;}}
+}''',
  'android/telephony/ims/feature/MmTelFeature.java': '''package android.telephony.ims.feature;
 import java.util.*;import java.util.concurrent.*;import android.os.Bundle;import android.telephony.ims.*;import android.telephony.ims.stub.*;
 public class MmTelFeature {

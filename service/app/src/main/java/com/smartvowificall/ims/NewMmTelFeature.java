@@ -92,7 +92,11 @@ final class NewMmTelFeature extends MmTelFeature {
             || c == MmTelCapabilities.CAPABILITY_TYPE_SMS)
         && (enabledCaps & c) != 0;
   }
-  public void changeEnabledCapabilities(CapabilityChangeRequest r, CapabilityCallbackProxy cb) {
+  synchronized boolean voiceAvailable() {
+    return ready && registered && rt.billable(slot)
+        && (enabledCaps & MmTelCapabilities.CAPABILITY_TYPE_VOICE) != 0;
+  }
+  public synchronized void changeEnabledCapabilities(CapabilityChangeRequest r, CapabilityCallbackProxy cb) {
     for (CapabilityChangeRequest.CapabilityPair p : r.getCapabilitiesToDisable())
       if (p.getRadioTech() == ImsRegistrationImplBase.REGISTRATION_TECH_IWLAN)
         enabledCaps &= ~p.getCapability();

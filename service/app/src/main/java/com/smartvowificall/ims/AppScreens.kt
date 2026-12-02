@@ -78,6 +78,7 @@ data class SimCardUi(
     val providerBound: Boolean,
     val imsState: String,
     val registered: Boolean,
+    val voiceAvailable: Boolean = false,
     val tunnelState: String,
     val voiceServiceOverride: Boolean,
     val fallbackReason: String = "",
@@ -227,28 +228,31 @@ fun OverviewPage(
 
     val enabledSims = state.sims.filter { it.eligible && it.slotEnabled }
     val registeredSims = enabledSims.filter { it.registered }
+    val voiceSims = registeredSims.filter { it.voiceAvailable }
     val anyConnecting = enabledSims.any { !it.registered && (it.tunnelState == "CONNECTING" || it.imsState == "REGISTERING" || it.imsState == "CONNECTING") }
     val core0 = state.clashCore(0)
     val core1 = state.clashCore(1)
 
     val heroAccent = when {
         !state.enabled -> p.textSecondary
-        registeredSims.isNotEmpty() -> p.accentGreen
+        voiceSims.isNotEmpty() -> p.accentGreen
         anyConnecting -> p.accentBlue
         else -> p.accentOrange
     }
     val heroBadge = when {
         !state.enabled -> "省电模式"
-        registeredSims.size >= 2 -> "双卡已连接"
-        registeredSims.size == 1 -> "卡槽 ${registeredSims[0].slotId + 1} 已连接"
+        voiceSims.size >= 2 -> "双卡已连接"
+        voiceSims.size == 1 -> "卡槽 ${voiceSims[0].slotId + 1} 已连接"
+        registeredSims.isNotEmpty() -> "IMS 已注册"
         enabledSims.isEmpty() -> "未启用卡槽"
         anyConnecting -> "正在连接"
         else -> "未连接"
     }
     val heroHeadline = when {
         !state.enabled -> "全部后台已停机省电"
-        registeredSims.size >= 2 -> "双卡网络通话已就绪"
-        registeredSims.size == 1 -> "网络通话已连接"
+        voiceSims.size >= 2 -> "双卡网络通话已就绪"
+        voiceSims.size == 1 -> "网络通话已连接"
+        registeredSims.isNotEmpty() -> "语音能力未就绪"
         enabledSims.isEmpty() -> "总开关已开启"
         else -> "等待网络通话连接"
     }
@@ -459,6 +463,7 @@ private fun SimCardView(
         !sim.eligible -> "SIM 未就绪"
         !masterEnabled -> "总开关已关"
         !sim.slotEnabled -> "未开启"
+        sim.registered && !sim.voiceAvailable -> "已注册 · 语音未就绪"
         sim.registered -> "已注册"
         sim.fallbackReason.isNotEmpty() -> "已回退蜂窝"
         sim.tunnelState == "CONNECTING" || sim.imsState == "REGISTERING" -> "连接中"
@@ -466,6 +471,7 @@ private fun SimCardView(
     }
     val statePillColor = when {
         !sim.eligible || !masterEnabled || !sim.slotEnabled -> p.textSecondary
+        sim.registered && !sim.voiceAvailable -> p.accentOrange
         sim.registered -> p.accentGreen
         sim.fallbackReason.isNotEmpty() -> p.accentOrange
         else -> p.accentBlue
@@ -537,7 +543,15 @@ private fun SimCardView(
                 modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp)
             )
         }
-        if (sim.fallbackReason.isNotEmpty() && masterEnabled && sim.slotEnabled) {
+        if (masterEnabled && sim.slotEnabled && sim.registered && !sim.voiceAvailable) {
+            Text(
+                text = "IMS 已注册，但语音能力未就绪。请检查系统的 Wi-Fi 通话开关及本卡的通话授权。",
+                color = p.accentOrange,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp)
+            )
+        }
+        if (sim.fallbackReason.isNotEmpty() && masterEnabled) {
             Text(
                 text = "当前已回退蜂窝：${sim.fallbackReason}",
                 color = p.accentOrange,

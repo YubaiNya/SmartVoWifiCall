@@ -25,6 +25,7 @@ public final class FallbackPolicy {
   public static final String REGISTRATION_BACKOFF = "REGISTRATION_BACKOFF";
   public static final String ENGINE_MANUAL_REQUIRED = "ENGINE_MANUAL_REQUIRED";
   public static final String ENGINE_RETRY_DISABLED = "ENGINE_RETRY_DISABLED";
+  public static final String RADIO_CONTROL_OVERRIDDEN = "RADIO_CONTROL_OVERRIDDEN";
 
   /** An already-held radio tolerates a briefly missing egress (e.g. Clash restarting). */
   public static final long EGRESS_GRACE_NANOS = TimeUnit.SECONDS.toNanos(60);
@@ -149,6 +150,8 @@ public final class FallbackPolicy {
   }
 
   public static String describe(String code) {
+    if (RADIO_CONTROL_OVERRIDDEN.equals(code))
+      return "蜂窝无线电被重新开启，已暂停此卡网络通话；需要时请重新开启卡槽";
     if (NO_EGRESS_SELECTED.equals(code)) return "未选择连接";
     if (EGRESS_NOT_TUN.equals(code)) return "连接不支持网络通话";
     if (EGRESS_UNAVAILABLE.equals(code)) return "连接不可用";

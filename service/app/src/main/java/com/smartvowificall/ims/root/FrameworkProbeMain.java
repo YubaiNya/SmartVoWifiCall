@@ -3,6 +3,8 @@ package com.smartvowificall.ims.root;
 import android.os.Looper;
 import android.os.Process;
 import android.telephony.ims.ImsMmTelManager;
+import android.telephony.ims.feature.MmTelFeature.MmTelCapabilities;
+import android.telephony.ims.stub.ImsRegistrationImplBase;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -34,9 +36,19 @@ public final class FrameworkProbeMain {
       manager.getRegistrationTransportType(Runnable::run, value -> { transport.set(value); done.countDown(); });
       manager.getFeatureState(Runnable::run, value -> { feature.set(value); done.countDown(); });
       boolean complete = done.await(12, TimeUnit.SECONDS);
-      System.out.println(new JSONObject().put("ok",complete).put("subId",subId)
+      JSONObject result = new JSONObject().put("ok",complete).put("subId",subId)
           .put("registrationState",registration.get()).put("transportType",transport.get())
-          .put("featureState",feature.get()));
+          .put("featureState",feature.get());
+      // Registration and a READY feature do not establish that Android enabled voice.
+      try {
+        int iwlan = ImsRegistrationImplBase.REGISTRATION_TECH_IWLAN;
+        result.put("wfcUserEnabled",manager.isVoWiFiSettingEnabled())
+            .put("voiceAvailableIwlan",manager.isAvailable(MmTelCapabilities.CAPABILITY_TYPE_VOICE,iwlan))
+            .put("smsAvailableIwlan",manager.isAvailable(MmTelCapabilities.CAPABILITY_TYPE_SMS,iwlan));
+      } catch (RuntimeException unavailable) {
+        result.put("capabilityProbeError",unavailable.getClass().getSimpleName());
+      }
+      System.out.println(result);
       if (complete) exit = 0;
     } catch (Throwable error) {
       System.out.println("{\"ok\":false,\"error\":\"" + error.getClass().getSimpleName() + "\"}");

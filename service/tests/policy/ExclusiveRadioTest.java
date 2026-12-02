@@ -7,21 +7,23 @@ public final class ExclusiveRadioTest {
   static void check(boolean value, String why) { checks++; if (!value) throw new AssertionError(why); }
   static final class Modem implements ExclusiveRadio.Backend {
     int state = 1;
-    boolean lease, restore, async, failSave, failPower;
+    boolean lease, restore, confirmed, async, failSave, failPower;
     final List<String> events = new ArrayList<>();
     public int state() { return state; }
     public boolean hasLease() { return lease; }
     public void saveLease(boolean on) throws Exception {
       if (failSave) throw new Exception("storage failure");
-      events.add("save:" + on); lease = true; restore = on;
+      events.add("save:" + on); lease = true; restore = on; confirmed = false;
     }
     public boolean restoreOn() { return restore; }
+    public boolean offConfirmed() { return confirmed; }
+    public void confirmOff() { confirmed = true; }
     public void power(boolean on) throws Exception {
       events.add("power:" + on);
       if (failPower) throw new Exception("modem failure");
       if (!async) state = on ? 1 : 0;
     }
-    public void forget() { events.add("forget"); lease = false; }
+    public void forget() { events.add("forget"); lease = false; confirmed = false; }
   }
   public static void main(String[] args) throws Exception {
     Modem target = new Modem(), mainland = new Modem();
@@ -70,7 +72,21 @@ public final class ExclusiveRadioTest {
     target.failPower = false;
     check(ExclusiveRadio.hold(target), "failed command can be retried");
     target.state = 1;
-    check(ExclusiveRadio.hold(target) && target.restore, "unexpected modem re-enable is closed again without losing original state");
+    size = target.events.size();
+    for (int i = 0; i < 24; i++) {
+      try { ExclusiveRadio.hold(target); throw new AssertionError("external ON was overridden"); }
+      catch (ExclusiveRadio.ReopenedException expected) {
+        check(target.state == 1 && target.events.size() == size && target.restore,
+            "external ON stays ON; no repeated commands or lost recovery intent");
+      }
+    }
+    check(ExclusiveRadio.release(target, false), "external ON hands back the lease");
+    check(target.events.get(target.events.size() - 1).equals("forget"), "handoff has no new power command");
+    check(ExclusiveRadio.hold(target), "an explicit new lease can start after handoff");
+
+    Modem restored = new Modem(); restored.lease = true; restored.restore = true; restored.confirmed = true;
+    try { ExclusiveRadio.hold(restored); throw new AssertionError("persisted confirmation lost after process restart"); }
+    catch (ExclusiveRadio.ReopenedException expected) { check(restored.events.isEmpty(), "restart does not resume power contention"); }
     System.out.println("PASS " + checks + " exclusive radio assertions; no live modem or call.");
   }
 }

@@ -811,7 +811,7 @@ class MainActivity : ComponentActivity() {
                     val cs = rt.clashState(selCid)
                     if (cs.running && cs.tunUp) cs.currentNode.ifEmpty { cs.savedNode } else ""
                 } else ""
-                val fbCode = rt.fallbackReasons[s.policy.slotId] ?: ""
+                val fbCode = rt.fallbackReasons[s.policy.slotId] ?: rt.radioPauseReason(s.policy.slotId)
                 val carrierLabel = s.carrierName.ifEmpty { s.simOperatorName }
                 simList.add(
                     SimCardUi(
@@ -832,6 +832,7 @@ class MainActivity : ComponentActivity() {
                         providerBound = b?.providerBound == true,
                         imsState = b?.ims ?: "IDLE",
                         registered = b?.registered == true,
+                        voiceAvailable = rt.voiceAvailable(s.policy.slotId),
                         tunnelState = b?.tunnel ?: "IDLE",
                         voiceServiceOverride = b?.voiceServiceOverride?.lastApplied() == true,
                         fallbackReason = if (fbCode.isEmpty()) "" else FallbackPolicy.describe(fbCode),

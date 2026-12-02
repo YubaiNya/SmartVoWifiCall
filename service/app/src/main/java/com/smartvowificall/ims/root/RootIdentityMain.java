@@ -156,7 +156,9 @@ public final class RootIdentityMain {
       } else
         throw new Failure("INVALID_ARGUMENT");
     } catch (Throwable error) {
-      String code = error instanceof Failure ? ((Failure) error).code : "IDENTITY_UNAVAILABLE";
+      String code = error instanceof Failure ? ((Failure) error).code
+          : error instanceof ExclusiveRadio.ReopenedException ? "RADIO_CONTROL_OVERRIDDEN"
+          : "IDENTITY_UNAVAILABLE";
       if (!(error instanceof Failure)) {
         System.err.println("RootIdentityMain error: " + error.getClass().getSimpleName());
       }
@@ -733,7 +735,7 @@ public final class RootIdentityMain {
       // Only radio-hold (under ImsLock) migrates a physical slot lease to the replacement eSIM
       // profile while preserving the original restoreOn intent.
       value.put("subId", identity.subId).put("simKey", sha256(identity.iccid))
-          .put("homePlmn", identity.homePlmn);
+          .put("homePlmn", identity.homePlmn).put("offConfirmed", false);
       writePrivateFile(file, value.toString().getBytes(StandardCharsets.UTF_8), RADIO_DIR);
     }
     return value;
@@ -742,17 +744,42 @@ public final class RootIdentityMain {
     if (readRadioLease(identity, false) == null || radioState(identity) != ExclusiveRadio.OFF)
       throw new Failure("CELLULAR_RADIO_NOT_OFF");
   }
+  private static String radioBootId() throws Exception {
+    String value = new String(Files.readAllBytes(new File("/proc/sys/kernel/random/boot_id").toPath()),
+        StandardCharsets.US_ASCII).trim();
+    if (!value.matches("[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}"))
+      throw new Failure("RADIO_BOOT_ID_UNAVAILABLE");
+    return value;
+  }
+  private static boolean radioOffConfirmed(JSONObject lease) throws Exception {
+    // Boot normally restores radio power. Only an ON within the same boot is a conflict.
+    return lease != null && lease.optBoolean("offConfirmed", false)
+        && radioBootId().equals(lease.optString("offConfirmedBootId"));
+  }
   private static ExclusiveRadio.Backend radioBackend(Context context, Identity identity, boolean adopt) {
     return new ExclusiveRadio.Backend() {
       public int state() throws Exception { return radioState(identity); }
       public boolean hasLease() throws Exception { return readRadioLease(identity, adopt) != null; }
       public boolean restoreOn() throws Exception { return readRadioLease(identity, adopt).getBoolean("restoreOn"); }
+      public boolean offConfirmed() throws Exception {
+        JSONObject lease = readRadioLease(identity, adopt);
+        return radioOffConfirmed(lease);
+      }
+      public void confirmOff() throws Exception {
+        JSONObject lease = readRadioLease(identity, false);
+        if (lease == null) throw new Failure("RADIO_LEASE_INVALID");
+        String bootId = radioBootId();
+        if (!lease.optBoolean("offConfirmed", false) || !bootId.equals(lease.optString("offConfirmedBootId"))) {
+          lease.put("offConfirmed", true).put("offConfirmedBootId", bootId);
+          writePrivateFile(radioJournal(identity.slotId), lease.toString().getBytes(StandardCharsets.UTF_8), RADIO_DIR);
+        }
+      }
       public void saveLease(boolean restoreOn) throws Exception {
         requireIdle(context);
         JSONObject value = new JSONObject().put("owner", IMS_PACKAGE).put("slot", identity.slotId)
             .put("subId", identity.subId).put("simKey", sha256(identity.iccid))
             .put("homePlmn", identity.homePlmn).put("restoreOn", restoreOn)
-            .put("method", RADIO_METHOD_MODEM);
+            .put("method", RADIO_METHOD_MODEM).put("offConfirmed", false);
         writePrivateFile(radioJournal(identity.slotId), value.toString().getBytes(StandardCharsets.UTF_8), RADIO_DIR);
       }
       public void power(boolean on) throws Exception {

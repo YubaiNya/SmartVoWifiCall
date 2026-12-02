@@ -1,8 +1,8 @@
-SmartVoWifiCall 0.6.9-dev: supplemental source and attribution notice
+SmartVoWifiCall 0.6.10-dev: supplemental source and attribution notice
 
 SmartVoWifiCall application and independent engine: GPL-3.0.
 Exact product sources for the candidate APK/module are provided in the attached
-SmartVoWifiCall-v0.6.9-dev-source.zip. Build scripts, engine source, tests and license files
+SmartVoWifiCall-v0.6.10-dev-source.zip. Build scripts, engine source, tests and license files
 are included; private signing keys, device configuration and logs are excluded.
 
 LiquidGlassBottomBar adapts the AndroidLiquidGlass LiquidBottomTabs, drag and

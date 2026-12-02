@@ -218,6 +218,25 @@ public final class FeatureLifecycleTest {
   }
   static void capabilityUpdates() throws Exception {
     try (Harness h = new Harness()) {
+      check(h.feature.voiceAvailable(), "registered voice-capable feature is available");
+      android.telephony.ims.feature.CapabilityChangeRequest disable = new android.telephony.ims.feature.CapabilityChangeRequest();
+      disable.addCapabilitiesToDisableForTech(1, 1);
+      h.feature.changeEnabledCapabilities(disable, null);
+      check(!h.feature.voiceAvailable() && h.feature.lastCapabilities == 8,
+          "registered SMS-only service must not be advertised as voice ready");
+      h.feature.registrationChanged(true);
+      check(!h.feature.voiceAvailable(), "registration polling respects framework voice disable");
+      android.telephony.ims.feature.CapabilityChangeRequest enable = new android.telephony.ims.feature.CapabilityChangeRequest();
+      enable.addCapabilitiesToEnableForTech(1, 1);
+      h.feature.changeEnabledCapabilities(enable, null);
+      check(h.feature.voiceAvailable(), "framework voice enable restores availability");
+      h.feature.registrationChanged(false);
+      check(!h.feature.voiceAvailable(), "configured voice is unavailable without registration");
+      h.feature.registrationChanged(true);
+      h.rt.allowBillable = false;
+      check(!h.feature.voiceAvailable(), "billing authorization is required for voice readiness");
+    }
+    try (Harness h = new Harness()) {
       check(h.feature.audioHandlerNotifications == 0, "no audio handler notification while no call exists");
       int before = h.feature.capabilityNotifications;
       for (int i = 0; i < 100; i++) h.feature.registrationChanged(true);
