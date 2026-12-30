@@ -34,8 +34,8 @@ android {
         applicationId = "com.smartvowificall.ims"
         minSdk = 33
         targetSdk = 37
-        versionCode = 30
-        versionName = "0.6.10-dev"
+        versionCode = 31
+        versionName = "0.6.11-dev"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
 

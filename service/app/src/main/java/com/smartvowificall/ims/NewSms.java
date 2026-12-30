@@ -3,6 +3,8 @@ package com.smartvowificall.ims;
 import android.telephony.SmsManager;
 import android.telephony.ims.stub.ImsSmsImplBase;
 import com.smartvowificall.ims.engine.EngineState;
+import com.smartvowificall.ims.engine.CallFailure;
+import com.smartvowificall.ims.sms.SmsServiceCentre;
 import java.util.*;
 
 /** Preserve Android's original TPDU and complete sends only after the network RP report. */
@@ -52,18 +54,19 @@ final class NewSms extends ImsSmsImplBase {
       }
       try { feature.rt.io.execute(() -> {
         boolean ok=false;
+        String code = "SMS_NOT_CONFIRMED";
         try {
-          String centre=smsc;
-          if(centre==null||centre.isEmpty()||centre.equals("00")) centre=feature.rt.readSmsc(b);
+          if (feature.binding() != b || !feature.rt.billable(feature.slot) || !b.registered)
+            throw new IllegalStateException("SMS_BINDING_CHANGED");
+          SmsServiceCentre centre = SmsServiceCentre.needsAddress(smsc) || "23410".equals(b.sim.policy.homePlmn)
+              ? feature.rt.readSmsc(b, smsc) : new SmsServiceCentre(smsc, "");
           if(feature.binding()!=b||!feature.rt.billable(feature.slot)||!b.registered) throw new IllegalStateException("SMS_BINDING_CHANGED");
-          Map<String,Object> result=b.engine.sendSmsPdu(centre,data);
+          Map<String,Object> result=b.engine.sendSmsPdu(centre.address,data,centre.psi);
           ok=Boolean.TRUE.equals(result.get("rpAck"));
         } catch(Exception error) {
-          String code=error.getMessage();
-          if(code==null||!Arrays.asList("SMS_SMSC_UNAVAILABLE","SMS_BINDING_CHANGED").contains(code))code="SMS_SUBMIT_FAILED";
-          feature.rt.smsDiagnostic(feature.slot,"submit",code);
+          code=CallFailure.smsCode(error.getMessage());
         }
-        feature.rt.smsDiagnostic(feature.slot,"submit",ok?"SMS_RP_ACK":"SMS_NOT_CONFIRMED");
+        feature.rt.smsDiagnostic(feature.slot,"submit",ok?"SMS_RP_ACK":code);
         final boolean accepted=ok;
         feature.rt.worker.execute(() -> complete(token,ref,accepted));
       }); } catch(RuntimeException error) { complete(token,ref,false); }

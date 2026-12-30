@@ -83,6 +83,10 @@ func TestValidateStrictAndDerivations(t *testing.T) {
 	giff.MNC = "10"
 	giff.IMSRealm = DeriveIMSRealm("234", "10")
 	giff.IMSI = "234100000000001"
+	hint, ok := LookupCarrierHint(giff.MCC, giff.MNC)
+	if !ok || !hint.DualStackIMS || !hint.RequireIMSIPSec || !hint.O2SMS {
+		t.Fatal("23410 requires dual-stack IMS, protected SIP and home-domain SMSC addressing")
+	}
 	if err := giff.Validate(true); err != nil {
 		t.Fatalf("expected giffgaff config valid, got: %v", err)
 	}

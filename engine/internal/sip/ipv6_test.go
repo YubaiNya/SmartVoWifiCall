@@ -5,20 +5,30 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
-	"github.com/YubaiNya/SmartVoWifiCall/engine/internal/ipsec"
-	"github.com/YubaiNya/SmartVoWifiCall/engine/internal/simauth"
 	"net"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/YubaiNya/SmartVoWifiCall/engine/internal/config"
+	"github.com/YubaiNya/SmartVoWifiCall/engine/internal/ipsec"
+	"github.com/YubaiNya/SmartVoWifiCall/engine/internal/simauth"
 )
 
 func TestIPv6RegistrationOverESP(t *testing.T) {
-	t.Run("plain-SIP", func(t *testing.T) { testIPv6Registration(t, false) })
-	t.Run("IMS-ESP", func(t *testing.T) { testIPv6Registration(t, true) })
+	t.Run("plain-SIP", func(t *testing.T) { testIPv6Registration(t, "30") })
+	t.Run("IMS-ESP", func(t *testing.T) { testIPv6Registration(t, "33") })
+	t.Run("giffgaff-23410", func(t *testing.T) { testIPv6Registration(t, "10") })
 }
-func testIPv6Registration(t *testing.T, protected bool) {
+func testIPv6Registration(t *testing.T, mnc string) {
+	profile, ok := config.LookupCarrierHint("234", mnc)
+	if !ok {
+		t.Fatal("missing UK carrier profile")
+	}
+	protected := profile.RequireIMSIPSec
+	realm := config.DeriveIMSRealm("234", mnc)
+	identity := "234" + mnc + "0000000001@" + realm
 	clientIP, serverIP := net.ParseIP("2001:db8:1234:5678:abcd:ef01:2345:6789"), net.ParseIP("2001:db8:2345:6789:abcd:ef01:3456:789a")
 	var a, b *ipsec.Tunnel
 	var err error
@@ -41,7 +51,8 @@ func testIPv6Registration(t *testing.T, protected bool) {
 	}
 	defer server.Close()
 	sim := &simauth.MockProvider{KeyMaterial: []byte("ipv6-test")}
-	client, err := NewClient(ClientConfig{Tunnel: a, PCSCF: serverIP, IMSRealm: "ims.mnc033.mcc234.3gppnetwork.org", IMPI: "234330000000001@ims.mnc033.mcc234.3gppnetwork.org", IMPU: "sip:234330000000001@ims.mnc033.mcc234.3gppnetwork.org", SimAuth: sim, RequireIPSec: protected})
+	client, err := NewClient(ClientConfig{Tunnel: a, PCSCF: serverIP, IMSRealm: realm, IMPI: identity,
+		IMPU: "sip:" + identity, SimAuth: sim, RequireIPSec: protected, O2SMS: profile.O2SMS})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +96,7 @@ func testIPv6Registration(t *testing.T, protected bool) {
 				response.StatusCode = 401
 				response.Reason = "Unauthorized"
 				nonce := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, 32))
-				response.AddHeader("WWW-Authenticate", fmt.Sprintf("Digest realm=\"ims.mnc030.mcc234.3gppnetwork.org\", nonce=\"%s\", algorithm=AKAv1-MD5, qop=\"auth\"", nonce))
+				response.AddHeader("WWW-Authenticate", fmt.Sprintf("Digest realm=\"%s\", nonce=\"%s\", algorithm=AKAv1-MD5, qop=\"auth\"", realm, nonce))
 				if protected {
 					params := map[string]uint64{}
 					for _, part := range strings.Split(req.GetHeader("Security-Client"), ";") {
@@ -120,6 +131,10 @@ func testIPv6Registration(t *testing.T, protected bool) {
 				done <- fmt.Errorf("security verify missing")
 				return
 			}
+			if round == 1 && profile.O2SMS {
+				response.AddHeader("P-Associated-URI", "<sip:alias@"+realm+">, <tel:+447700900001>")
+				response.AddHeader("Service-Route", "<sip:orig@scscf."+realm+";lr>")
+			}
 			if e = socket.WriteTo(p.SrcIP, p.SrcPort, response.Encode()); e != nil {
 				done <- e
 				return
@@ -137,6 +152,34 @@ func testIPv6Registration(t *testing.T, protected bool) {
 	}
 	if !client.Registered() {
 		t.Fatal("not registered")
+	}
+	if profile.O2SMS {
+		// Max-size binary TPDU through the very same transport-mode SAs as REGISTER.
+		data := append([]byte{1, 7, 4, 0x91, 0x21, 0x43, 0, 4, 140}, bytes.Repeat([]byte{0x51}, 140)...)
+		psi := "sip:sc@" + realm
+		go func() {
+			_, err := client.SendSMSPDUWithPSI(ctx, "+447700900000", data, psi)
+			done <- err
+		}()
+		got, peer := readCallMessage(t, protectedSocket)
+		if !strings.HasPrefix(got.GetHeader("Route"), "<sip:["+serverIP.String()+"]:5063;lr>, ") ||
+			!strings.Contains(got.GetHeader("Via"), fmt.Sprintf("[%s]:%d;branch=", clientIP, client.contactPort())) ||
+			got.GetHeader("Security-Verify") != securityServer || !bytes.HasSuffix(got.Body, data) ||
+			got.RequestURI != psi || got.GetHeader("P-Preferred-Identity") != "<tel:+447700900001>" {
+			t.Fatal("invalid protected IPv6 SMS routing, verification or payload")
+		}
+		if err := protectedSocket.WriteTo(peer.SrcIP, peer.SrcPort, callReply(got, 202).Encode()); err != nil {
+			t.Fatal(err)
+		}
+		report := smsTestRequest()
+		report.Body = []byte{RPAckN2MS, got.Body[1]}
+		report.AddHeader("In-Reply-To", got.GetHeader("Call-ID"))
+		if err := protectedSocket.WriteTo(peer.SrcIP, peer.SrcPort, report.Encode()); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
 	}
 	sdp := BuildSDP(MediaOffer{LocalIP: clientIP, LocalPort: 40000, SessionID: 1})
 	if !strings.Contains(string(sdp), "IN IP6 "+clientIP.String()) {
@@ -156,7 +199,7 @@ type registrationMTUPipe struct {
 
 func (p *registrationMTUPipe) SendESP(packet []byte) error {
 	if len(packet)+28 > 1400 {
-		p.t.Errorf("REGISTER exceeds proxy MTU: %d", len(packet)+28)
+		p.t.Errorf("SIP packet exceeds proxy MTU: %d", len(packet)+28)
 	}
 	return (&espPipe{peer: p.peer}).SendESP(packet)
 }

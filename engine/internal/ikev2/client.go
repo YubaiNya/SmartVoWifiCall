@@ -35,6 +35,7 @@ type SessionConfig struct {
 	DPDInterval    time.Duration
 	Logger         *diag.Logger
 	PreferIPv6     bool
+	DualStackIMS   bool
 	ProxyTransport bool // Isolated proxy TUN may rewrite UDP reply source addresses.
 }
 
@@ -597,16 +598,17 @@ func (c *Client) handshake(ctx context.Context) error {
 	}
 	idiBody := BuildIDPayload(3, c.cfg.EAPIdentity) // ID_RFC822_ADDR = 3
 	idrBody := BuildIDPayload(2, c.cfg.APN)         // ID_FQDN = 2
+	cfgRequest, selectors := c.cfg.imsChildRequest()
 
 	auth1Payloads := []Payload{
 		{Type: PayloadIDi, Body: idiBody},
 		{Type: PayloadNotify, Body: buildNotify(16417, nil)},
 		{Type: PayloadNotify, Body: buildNotify(NotifyInitialContact, nil)},
 		{Type: PayloadIDr, Body: idrBody},
-		{Type: PayloadCP, Body: BuildCFGRequestForFamily(c.cfg.PreferIPv6)},
+		{Type: PayloadCP, Body: cfgRequest},
 		{Type: PayloadSA, Body: BuildMultiChildESPProposal(localChildSPI)},
-		{Type: PayloadTSi, Body: BuildTSAll(c.cfg.PreferIPv6)},
-		{Type: PayloadTSr, Body: BuildTSAll(c.cfg.PreferIPv6)},
+		{Type: PayloadTSi, Body: selectors},
+		{Type: PayloadTSr, Body: selectors},
 	}
 	c.msgID = 1
 	auth1Req, err := EncodeEncryptedPacket(Header{

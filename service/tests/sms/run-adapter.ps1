@@ -9,6 +9,7 @@ $smsAdapterSources = @(
   (Join-Path $smsAdapterService 'app\src\main\java\com\smartvowificall\ims\NewSms.java'),
   (Join-Path $smsAdapterService 'app\src\main\java\com\smartvowificall\ims\sms\SmsPduCodec.java'),
   (Join-Path $smsAdapterService 'app\src\main\java\com\smartvowificall\ims\engine\EngineState.java'),
+  (Join-Path $smsAdapterService 'app\src\main\java\com\smartvowificall\ims\engine\CallFailure.java'),
   (Join-Path $smsAdapterRoot 'adapter-mocks\android\telephony\SmsManager.java'),
   (Join-Path $smsAdapterRoot 'adapter-mocks\android\telephony\ims\stub\ImsSmsImplBase.java'),
   (Join-Path $smsAdapterRoot 'adapter-mocks\com\smartvowificall\ims\AdapterEnvironment.java'),

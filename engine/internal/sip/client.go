@@ -30,6 +30,7 @@ type ClientConfig struct {
 	Slot           int
 	ICCID          string
 	SMSC           string
+	O2SMS          bool
 	SMSReceiptPath string
 	SimAuth        simauth.Provider
 	IncludeAMR     bool
@@ -86,6 +87,7 @@ type Client struct {
 	regCallID             string
 	regCSeq               int
 	associatedURI         string
+	associatedTel         string
 	serviceRoute          string
 	epoch                 string
 	revision              int64
@@ -190,6 +192,45 @@ func (c *Client) contactURI() string {
 	return fmt.Sprintf("<sip:%s@%s;transport=udp>", user, net.JoinHostPort(c.localIP.String(), strconv.Itoa(int(c.contactPort()))))
 }
 
+func (c *Client) authenticateIMS(ctx context.Context, rand16, autn16 []byte) (*simauth.AuthResponse, error) {
+	authResp, err := c.cfg.SimAuth.Authenticate(ctx, simauth.AuthRequest{
+		Slot:    c.cfg.Slot,
+		ICCID:   c.cfg.ICCID,
+		AppType: simauth.AppISIM,
+		RAND:    rand16,
+		AUTN:    autn16,
+	})
+	if err != nil {
+		// Fallback to USIM application when card has no ISIM applet
+		authResp, err = c.cfg.SimAuth.Authenticate(ctx, simauth.AuthRequest{
+			Slot:    c.cfg.Slot,
+			ICCID:   c.cfg.ICCID,
+			AppType: simauth.AppUSIM,
+			RAND:    rand16,
+			AUTN:    autn16,
+		})
+	}
+	return authResp, err
+}
+
+func (c *Client) imsDigestHeader(method, reqURI string, params map[string]string, realm, alg, qop string, authResp *simauth.AuthResponse) string {
+	var authHeader string
+	nc := "00000001"
+	cnonce := randHex(8)
+	digest := ComputeAKADigest(c.cfg.IMPI, realm, method, reqURI, params["nonce"], nc, cnonce, qop, alg, authResp.RES, authResp.IK, authResp.CK)
+	if qop != "" {
+		authHeader = fmt.Sprintf("Digest username=\"%s\", realm=\"%s\", nonce=\"%s\", uri=\"%s\", response=\"%s\", algorithm=%s, qop=%s, nc=%s, cnonce=\"%s\"",
+			c.cfg.IMPI, realm, params["nonce"], reqURI, digest, alg, qop, nc, cnonce)
+	} else {
+		authHeader = fmt.Sprintf("Digest username=\"%s\", realm=\"%s\", nonce=\"%s\", uri=\"%s\", response=\"%s\", algorithm=%s",
+			c.cfg.IMPI, realm, params["nonce"], reqURI, digest, alg)
+	}
+	if opq := params["opaque"]; opq != "" {
+		authHeader += fmt.Sprintf(", opaque=\"%s\"", opq)
+	}
+	return authHeader
+}
+
 // Register performs IMS SIP REGISTER with 401 AKA Digest authentication (including AUTS resync).
 func (c *Client) Register(ctx context.Context) (result error) {
 	defer func() {
@@ -260,7 +301,11 @@ func (c *Client) Register(ctx context.Context) (result error) {
 			c.refreshAt = time.Now().Add(refreshDelay(lifetime))
 			c.expiryKnown = known
 			c.regState = "REGISTERED"
-			if pau := resp.GetHeader("P-Associated-URI"); pau != "" {
+			if c.cfg.O2SMS {
+				// Use only aliases from this registration, including on refresh.
+				c.associatedTel = smsAssociatedTel(resp.GetAllHeaders("P-Associated-URI"))
+				c.associatedURI = smsURI(resp.GetHeader("P-Associated-URI"))
+			} else if pau := resp.GetHeader("P-Associated-URI"); pau != "" {
 				c.associatedURI = strings.Trim(strings.Split(pau, ",")[0], " <>")
 			}
 			if sr := strings.Join(resp.GetAllHeaders("Service-Route"), ", "); sr != "" {
@@ -294,23 +339,7 @@ func (c *Client) Register(ctx context.Context) (result error) {
 				c.setRegState("DISCONNECTED", false)
 				return err
 			}
-			authResp, err := c.cfg.SimAuth.Authenticate(ctx, simauth.AuthRequest{
-				Slot:    c.cfg.Slot,
-				ICCID:   c.cfg.ICCID,
-				AppType: simauth.AppISIM,
-				RAND:    rand16,
-				AUTN:    autn16,
-			})
-			if err != nil {
-				// Fallback to USIM application when card has no ISIM applet
-				authResp, err = c.cfg.SimAuth.Authenticate(ctx, simauth.AuthRequest{
-					Slot:    c.cfg.Slot,
-					ICCID:   c.cfg.ICCID,
-					AppType: simauth.AppUSIM,
-					RAND:    rand16,
-					AUTN:    autn16,
-				})
-			}
+			authResp, err := c.authenticateIMS(ctx, rand16, autn16)
 			if err != nil {
 				c.setRegState("DISCONNECTED", false)
 				return fmt.Errorf("SIP_AKA_AUTH_FAILED: %w", err)
@@ -336,19 +365,7 @@ func (c *Client) Register(ctx context.Context) (result error) {
 			if strings.Contains(params["qop"], "auth") {
 				qop = "auth"
 			}
-			nc := "00000001"
-			cnonce := randHex(8)
-			digest := ComputeAKADigest(c.cfg.IMPI, realm, "REGISTER", reqURI, params["nonce"], nc, cnonce, qop, alg, authResp.RES, authResp.IK, authResp.CK)
-			if qop != "" {
-				authHeader = fmt.Sprintf("Digest username=\"%s\", realm=\"%s\", nonce=\"%s\", uri=\"%s\", response=\"%s\", algorithm=%s, qop=%s, nc=%s, cnonce=\"%s\"",
-					c.cfg.IMPI, realm, params["nonce"], reqURI, digest, alg, qop, nc, cnonce)
-			} else {
-				authHeader = fmt.Sprintf("Digest username=\"%s\", realm=\"%s\", nonce=\"%s\", uri=\"%s\", response=\"%s\", algorithm=%s",
-					c.cfg.IMPI, realm, params["nonce"], reqURI, digest, alg)
-			}
-			if opq := params["opaque"]; opq != "" {
-				authHeader += fmt.Sprintf(", opaque=\"%s\"", opq)
-			}
+			authHeader = c.imsDigestHeader("REGISTER", reqURI, params, realm, alg, qop, authResp)
 			continue
 		}
 		if c.cfg.Logger != nil {
@@ -990,11 +1007,20 @@ func (c *Client) sendSIP(msg *Message) error {
 func (c *Client) sendRequestWaitFinal(ctx context.Context, branch string, msg *Message) (*Message, error) {
 	ch := c.registerTx(branch, msg)
 	defer c.unregisterTx(branch)
-	for attempt := 0; attempt < 3; attempt++ {
+	attempts, interval := 3, 3*time.Second
+	if c.cfg.O2SMS && msg.Method == "MESSAGE" && len(msg.Body) > 0 && msg.Body[0] == RPDataMS2N {
+		// A missing SIP response does not mean the SMS was not accepted.
+		// An explicit AKA challenge is handled separately by SendSMSPDUWithPSI.
+		attempts, interval = 1, 15*time.Second
+	}
+	for attempt := 0; attempt < attempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if err := c.sendSIP(msg); err != nil {
 			return nil, err
 		}
-		timer := time.NewTimer(3 * time.Second)
+		timer := time.NewTimer(interval)
 		for {
 			select {
 			case resp := <-ch:

@@ -90,7 +90,9 @@ public final class FeatureLifecycleTest {
       h.event(incomingEvent?"incomingCall":"callEnded",terminal("fixture-epoch",4,"incoming",incomingEvent));
       check(listener.terminated.get()==1,"duplicate terminal is idempotent");
       NewCallSession next=(NewCallSession)h.feature.createCallSession(new ImsCallProfile(1,2));next.start("000000000",null);
-      await(()->h.dials.get()==1,"subsequent simulated outgoing request is admitted");
+      // The fake transport counts the request before the worker processes the reply.
+      await(()->h.dials.get()==1 && h.feature.calls.get("next-outgoing")==next,
+          "subsequent simulated outgoing request receives its call ID");
     }
     try(Harness h=new Harness()){
       NewCallSession s=h.ring("01234567890");h.snapshot(5,"IN_CALL","incoming","INCOMING","01234567890");
@@ -165,7 +167,8 @@ public final class FeatureLifecycleTest {
       NewCallSession ok=(NewCallSession)h.feature.createCallSession(new ImsCallProfile(1,2));
       ImsCallSessionListener l4=new ImsCallSessionListener();ok.setListener(l4);
       ok.start("+441234567890",null);
-      await(()->h.dials.get()==1,"confirmed radio OFF permits VoWiFi dial");
+      await(()->h.dials.get()==1 && h.feature.calls.get("next-outgoing")==ok,
+          "confirmed radio OFF permits VoWiFi dial");
       check(h.rt.radioChecks==2,"live pre-dial radio verification ran before dial");
     }
   }
@@ -202,7 +205,8 @@ public final class FeatureLifecycleTest {
       NewCallSession third = (NewCallSession) h.feature.createCallSession(new ImsCallProfile(1,2));
       third.setListener(new ImsCallSessionListener());
       third.start("000000000", null);
-      await(() -> h.dials.get() == 2, "subsequent call remains possible after failed redial");
+      await(() -> h.dials.get() == 2 && h.feature.calls.get("next-outgoing") == third,
+          "subsequent call remains possible after failed redial");
     }
     try (Harness h = new Harness()) {
       NewCallSession call = (NewCallSession) h.feature.createCallSession(new ImsCallProfile(1,2));

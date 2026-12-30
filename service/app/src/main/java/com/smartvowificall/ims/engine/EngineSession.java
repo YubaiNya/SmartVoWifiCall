@@ -239,9 +239,21 @@ public final class EngineSession implements Closeable {
     return call("sendSms", map("number", number, "text", text));
   }
   public Map<String,Object> sendSmsPdu(String smsc,byte[] pdu) throws IOException {
+    return sendSmsPdu(smsc, pdu, "");
+  }
+  public Map<String,Object> sendSmsPdu(String smsc, byte[] pdu, String psi) throws IOException {
     gate();
     if(pdu==null||pdu.length<2||pdu.length>232) throw new IllegalArgumentException("SMS_PDU_INVALID");
-    return controlRequest("sendSmsPdu",map("smsc",smsc==null?"":smsc,"pdu",java.util.Base64.getEncoder().encodeToString(pdu)),70000);
+    Map<String,Object> params = map("smsc", smsc == null ? "" : smsc,
+        "pdu", java.util.Base64.getEncoder().encodeToString(pdu));
+    if (psi != null && !psi.isEmpty()) params.put("smscPsi", psi);
+    try {
+      return controlRequest("sendSmsPdu", params, 70000);
+    } catch (EngineRpcClient.RpcException error) {
+      throw new IOException(CallFailure.smsCode(error.diagnosticCode()));
+    } catch (EngineRpcClient.RequestTimeoutException error) {
+      throw new IOException("SMS_SUBMIT_UNKNOWN");
+    }
   }
   public Map<String,Object> getPendingSms() throws IOException { return call("getPendingSms",Collections.emptyMap()); }
   public Map<String,Object> acknowledgeSms(String id,int result,byte[] pdu) throws IOException {

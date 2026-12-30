@@ -283,6 +283,7 @@ func (e *Engine) connectOnce() error {
 			SimAuth:        e.simAuth,
 			Logger:         e.logger,
 			PreferIPv6:     hint.PreferIPv6,
+			DualStackIMS:   hint.DualStackIMS,
 			ProxyTransport: e.opts.Config.Transport == "iface:wfctun0" || e.opts.Config.Transport == "iface:wfctun1",
 		})
 		if err == nil {
@@ -337,6 +338,7 @@ func (e *Engine) connectOnce() error {
 		Slot:      e.opts.Config.Slot,
 		ICCID:     e.opts.Config.ICCID,
 		SMSC:      e.opts.Config.SMSC,
+		O2SMS:     hint.O2SMS,
 		SMSReceiptPath: func() string {
 			if e.opts.LogDir == "" {
 				return ""
@@ -762,12 +764,12 @@ func (e *Engine) requireSIP() *sip.Client {
 	return e.sipClient
 }
 
-func (e *Engine) SendSMSPDU(ctx context.Context, smsc string, tpdu []byte) (map[string]any, error) {
+func (e *Engine) SendSMSPDU(ctx context.Context, smsc string, tpdu []byte, psi string) (map[string]any, error) {
 	sc := e.requireSIP()
 	if sc == nil {
 		return nil, &rpc.RPCError{Code: 2002, Message: "IMS_NOT_REGISTERED"}
 	}
-	return sc.SendSMSPDU(ctx, smsc, tpdu)
+	return sc.SendSMSPDUWithPSI(ctx, smsc, tpdu, psi)
 }
 func (e *Engine) PendingSMS() (map[string]any, error) {
 	sc := e.requireSIP()

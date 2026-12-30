@@ -562,6 +562,19 @@ func BuildTSAll(ipv6 bool) []byte {
 	return out
 }
 
+// An IPV4V6 request needs matching traffic selectors. Only the first four
+// bytes of each CP and TS body are a header, shared by all entries.
+func (cfg SessionConfig) imsChildRequest() (cp, ts []byte) {
+	cp = BuildCFGRequestForFamily(cfg.PreferIPv6)
+	ts = BuildTSAll(cfg.PreferIPv6)
+	if cfg.DualStackIMS {
+		cp = append(cp, BuildCFGRequestForFamily(!cfg.PreferIPv6)[4:]...)
+		ts = append(ts, BuildTSAll(!cfg.PreferIPv6)[4:]...)
+		ts[0] = 2
+	}
+	return cp, ts
+}
+
 func BuildCFGRequest() []byte {
 	return BuildCFGRequestForFamily(false)
 }
@@ -593,6 +606,7 @@ func ParseCFGReply(body []byte) (*CFGResult, error) {
 		return nil, errors.New("IKE_CFG_REPLY_INVALID")
 	}
 	res := &CFGResult{}
+	var local4, local6 net.IP
 	off := 4
 	for off+4 <= len(body) {
 		atype := binary.BigEndian.Uint16(body[off:off+2]) & 0x7FFF
@@ -607,7 +621,7 @@ func ParseCFGReply(body []byte) (*CFGResult, error) {
 			ip := net.IPv4(val[0], val[1], val[2], val[3]).To4()
 			switch atype {
 			case AttrInternalIP4Addr:
-				res.LocalIP = ip
+				local4 = ip
 			case AttrInternalIP4DNS:
 				res.DNS = append(res.DNS, ip)
 			case AttrPCSCFIP4Addr:
@@ -618,10 +632,13 @@ func ParseCFGReply(body []byte) (*CFGResult, error) {
 			if alen != 17 || val[16] > 128 {
 				return nil, errors.New("IKE_CFG_IPV6_ADDRESS_INVALID")
 			}
-			res.LocalIP = append(net.IP(nil), val[:16]...)
+			if net.IP(val[:16]).To4() != nil {
+				return nil, errors.New("IKE_CFG_IPV6_ADDRESS_INVALID")
+			}
+			local6 = append(net.IP(nil), val[:16]...)
 		}
 		if atype == AttrInternalIP6DNS || atype == AttrPCSCFIP6Addr {
-			if alen != 16 {
+			if alen != 16 || net.IP(val).To4() != nil {
 				return nil, errors.New("IKE_CFG_IPV6_SERVER_INVALID")
 			}
 			ip := append(net.IP(nil), val...)
@@ -634,6 +651,14 @@ func ParseCFGReply(body []byte) (*CFGResult, error) {
 	}
 	if off != len(body) {
 		return nil, errors.New("IKE_CFG_ATTRIBUTE_TRUNCATED")
+	}
+	// One tunnel carries a single IP family. Honor the gateway's P-CSCF
+	// ordering, independent of the order in which the UE addresses arrived.
+	res.LocalIP = local4
+	if local4 == nil {
+		res.LocalIP = local6
+	} else if local6 != nil && len(res.PCSCF) != 0 && res.PCSCF[0].To4() == nil {
+		res.LocalIP = local6
 	}
 	if res.LocalIP != nil {
 		matched := res.PCSCF[:0]

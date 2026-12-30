@@ -416,6 +416,15 @@ public final class EngineContractTest {
             int before=observed.size();session.acknowledgeLogs(Collections.singletonList("private-journal-key"));
             check(observed.size()==before,"Log cleanup does not recursively record journal payloads");
             check(CallFailure.sipStatus("SIP_INVITE_487")==487 && CallFailure.sipStatus("SIP_INVITE_487 extra")==0,"Only exact SIP status codes accepted");
+            remote.set("SMS_SIP_401_NO_CHALLENGE");
+            IOException rejected=throwsType(IOException.class,()->session.sendSmsPdu("+447700900123",new byte[]{1,2},"sip:private-proof@ims.example"));
+            check(remote.get().equals(rejected.getMessage()),"Bare rejection remains distinguishable");
+            String summary=observed.get(observed.size()-1);
+            check(summary.contains(remote.get()) && !summary.contains("private-proof") && !summary.contains("447700900123"),
+                "SMSC and IMS service identity excluded from packet observation");
+            remote.set("SMS_SIP_401_NO_CHALLENGE private-proof");
+            rejected=throwsType(IOException.class,()->session.sendSmsPdu("+447700900123",new byte[]{1,2}));
+            check("SMS_SUBMIT_FAILED".equals(rejected.getMessage()),"Untrusted remote diagnostics are not propagated");
         }
     }
     public static void main(String[] args) throws Exception {

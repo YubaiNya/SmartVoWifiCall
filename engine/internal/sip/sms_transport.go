@@ -154,21 +154,6 @@ func smsURI(header string) string {
 	return uri
 }
 
-func (c *Client) smsMessage(target string, body []byte) *Message {
-	m := &Message{Method: "MESSAGE", RequestURI: target, Body: body}
-	m.AddHeader("Via", fmt.Sprintf("SIP/2.0/UDP %s;branch=z9hG4bK%s;rport", net.JoinHostPort(c.localIP.String(), strconv.Itoa(int(c.localPort()))), randHex(8)))
-	m.AddHeader("Max-Forwards", "70")
-	m.AddHeader("From", fmt.Sprintf("<%s>;tag=%s", c.effectiveFromURI(), randHex(6)))
-	m.AddHeader("To", "<"+target+">")
-	m.AddHeader("Call-ID", "sms-"+randHex(16))
-	m.AddHeader("CSeq", fmt.Sprintf("%d MESSAGE", c.cseq.Add(1)))
-	m.AddHeader("Content-Type", "application/vnd.3gpp.sms")
-	if sr := c.effectiveServiceRoute(); sr != "" {
-		m.AddHeader("Route", sr)
-	}
-	return m
-}
-
 func (c *Client) handleSMS(req *Message) {
 	if strings.ToLower(strings.TrimSpace(strings.SplitN(req.GetHeader("Content-Type"), ";", 2)[0])) != "application/vnd.3gpp.sms" {
 		_ = c.sendSIP(c.buildReply(req, 415, "Unsupported Media Type", randHex(6), nil, ""))
@@ -189,7 +174,8 @@ func (c *Client) handleSMS(req *Message) {
 		}
 		c.mu.Lock()
 		tx := c.smsSent[req.Body[1]]
-		matched := tx != nil && (req.GetHeader("In-Reply-To") == "" || req.GetHeader("In-Reply-To") == tx.callID)
+		refs := req.GetAllHeaders("In-Reply-To")
+		matched := tx != nil && tx.callID != "" && (len(refs) == 0 || (len(refs) == 1 && refs[0] == tx.callID))
 		c.mu.Unlock()
 		if matched {
 			_ = c.sendSIP(c.buildReply(req, 200, "OK", randHex(6), nil, ""))
@@ -202,7 +188,13 @@ func (c *Client) handleSMS(req *Message) {
 			}
 			return
 		}
-		// A late report is acknowledged at SIP level but cannot complete another send.
+		// TS 24.341 5.3.1.2: an explicitly unrelated report must not
+		// complete any submit, even when its 8-bit reference was reused.
+		if c.cfg.O2SMS && len(refs) != 0 {
+			_ = c.sendSIP(c.buildReply(req, 488, "Not Acceptable Here", randHex(6), nil, ""))
+			return
+		}
+		// Late reports without an explicit correlation ID cannot complete another send.
 		_ = c.sendSIP(c.buildReply(req, 200, "OK", randHex(6), nil, ""))
 		return
 	}
@@ -343,6 +335,29 @@ func (c *Client) smsTrace(stage string, status int) {
 	}
 }
 
+// Keep only bounded numeric network diagnostics. SIP reason phrases,
+// warning text, headers and the RP payload can contain subscriber data.
+func (c *Client) smsRejection(resp *Message) {
+	if c.cfg.Logger == nil {
+		return
+	}
+	fields := map[string]any{"protocol": "sip", "stage": "sms_rejection", "slot": c.cfg.Slot, "status": resp.StatusCode,
+		"www": resp.GetHeader("WWW-Authenticate") != "", "proxy": resp.GetHeader("Proxy-Authenticate") != ""}
+	// Classify a bare refusal without persisting network-provided strings.
+	phrase := strings.ToLower(strings.TrimSpace(resp.Reason))
+	fields["standardUnauthorized"] = phrase == "unauthorized" || phrase == "unauthorised"
+	fields["hasReason"] = resp.GetHeader("Reason") != ""
+	fields["hasWarning"] = resp.GetHeader("Warning") != ""
+	fields["hasSecurityServer"] = resp.GetHeader("Security-Server") != ""
+	fields["reasonCauses"] = reasonCauses(resp)
+	if w := strings.Fields(resp.GetHeader("Warning")); len(w) > 0 {
+		if n, err := strconv.ParseUint(w[0], 10, 10); err == nil && n >= 300 && n < 400 {
+			fields["warningCode"] = n
+		}
+	}
+	c.cfg.Logger.Auth(fields)
+}
+
 // smsc is Android's encoded SC address (length + TOA + BCD), or an explicitly
 // read E.164 SC address. Empty identities are never replaced with an IMS realm.
 func smsServiceCentre(smsc string) (string, []byte, error) {
@@ -415,9 +430,25 @@ func validateSubmitPDU(tp []byte) bool {
 	}
 	return true
 }
+
 func (c *Client) SendSMSPDU(ctx context.Context, smsc string, tp []byte) (map[string]any, error) {
+	return c.SendSMSPDUWithPSI(ctx, smsc, tp, "")
+}
+
+// SendSMSPDUWithPSI uses the optional card-provisioned service identity for
+// this submission only. Never substitute it for the RP service centre.
+func (c *Client) SendSMSPDUWithPSI(ctx context.Context, smsc string, tp []byte, psi string) (map[string]any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !c.Registered() {
 		return nil, errors.New("IMS_NOT_REGISTERED")
+	}
+	if c.cfg.O2SMS && c.protectedPort.Load() == 0 {
+		return nil, errors.New("SMS_PROTECTION_REQUIRED")
+	}
+	if psi != "" && (!c.cfg.O2SMS || !validServiceIdentity(psi, c.cfg.IMSRealm)) {
+		return nil, errors.New("SMS_PSI_INVALID")
 	}
 	if !validateSubmitPDU(tp) {
 		return nil, errors.New("SMS_TPDU_INVALID")
@@ -457,6 +488,13 @@ func (c *Client) SendSMSPDU(ctx context.Context, smsc string, tp []byte) (map[st
 	body = append(body, byte(len(tp)))
 	body = append(body, tp...)
 	m := c.smsMessage(target, body)
+	if psi != "" {
+		m.RequestURI = psi
+		m.SetHeader("To", "<"+psi+">")
+		c.smsTrace("route_sim_psi", 0)
+	} else if c.cfg.O2SMS {
+		c.smsTrace("route_smsc", 0)
+	}
 	c.mu.Lock()
 	tx.callID = m.GetHeader("Call-ID")
 	c.mu.Unlock()
@@ -466,8 +504,24 @@ func (c *Client) SendSMSPDU(ctx context.Context, smsc string, tp []byte) (map[st
 	if err != nil {
 		return nil, err
 	}
+	if resp.StatusCode == 401 || resp.StatusCode == 407 {
+		// A report may arrive while the SIM is processing the challenge.
+		// Never follow a contradictory report with another transaction.
+		if len(tx.result) == 0 && c.authorizeSMSSubmit(ctx, m, resp) && len(tx.result) == 0 {
+			c.smsTrace("auth_retry", resp.StatusCode)
+			resp, err = c.sendRequestWaitFinal(ctx, extractBranch(m.GetHeader("Via")), m)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
 	c.smsTrace("submit_response", resp.StatusCode)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		c.smsRejection(resp)
+		if (resp.StatusCode == 401 && strings.TrimSpace(resp.GetHeader("WWW-Authenticate")) == "") ||
+			(resp.StatusCode == 407 && strings.TrimSpace(resp.GetHeader("Proxy-Authenticate")) == "") {
+			return nil, fmt.Errorf("SMS_SIP_%d_NO_CHALLENGE", resp.StatusCode)
+		}
 		return nil, fmt.Errorf("SMS_SIP_%d", resp.StatusCode)
 	}
 	select {

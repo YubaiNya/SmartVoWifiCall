@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/YubaiNya/SmartVoWifiCall/engine/internal/diag"
 )
 
 const MaxLineBytes = 1024 * 1024
@@ -49,7 +51,7 @@ type Reconnecter interface {
 }
 
 type SMSPDUHandler interface {
-	SendSMSPDU(context.Context, string, []byte) (map[string]any, error)
+	SendSMSPDU(context.Context, string, []byte, string) (map[string]any, error)
 	PendingSMS() (map[string]any, error)
 	AcknowledgeSMS(string, int, []byte) (map[string]any, error)
 }
@@ -242,7 +244,8 @@ func (s *Server) dispatch(method string, params map[string]any) (map[string]any,
 		return map[string]any{
 			"version":       1,
 			"engine":        "smartvowificall-engine",
-			"engineVersion": "0.1.0-native",
+			"engineVersion": "0.6.11-dev",
+			"sourceDigest":  diag.SourceDigest,
 		}, nil
 	case "ping":
 		return map[string]any{
@@ -375,7 +378,15 @@ func (s *Server) dispatch(method string, params map[string]any) (map[string]any,
 			if len(sc) > 128 {
 				return nil, &RPCError{Code: 400, Message: "SMS_SMSC_INVALID"}
 			}
-			return h.SendSMSPDU(s.ctx, sc, pdu)
+			psi := ""
+			if value, present := params["smscPsi"]; present {
+				var valid bool
+				psi, valid = value.(string)
+				if !valid || len(psi) > 255 {
+					return nil, &RPCError{Code: 400, Message: "SMS_PSI_INVALID"}
+				}
+			}
+			return h.SendSMSPDU(s.ctx, sc, pdu, psi)
 		}
 		id, _ := params["smsId"].(string)
 		result, valid := asInt64(params["result"])

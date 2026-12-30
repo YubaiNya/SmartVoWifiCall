@@ -144,6 +144,10 @@ func TestSMSSubmitPreservesPDUAndWaitsForRP(t *testing.T) {
 			if msg.RequestURI != "tel:+1234" || !bytes.Equal(msg.Body[8:], tp) {
 				t.Fatal("SMSC or original TPDU not preserved")
 			}
+			if msg.GetHeader("P-Preferred-Identity") != "" || msg.GetHeader("Accept-Contact") != "" ||
+				msg.GetHeader("Request-Disposition") != "" {
+				t.Fatal("O2-specific SMS headers leaked to the standard profile")
+			}
 			_ = sock.WriteTo(p.SrcIP, p.SrcPort, callReply(msg, 202).Encode())
 			select {
 			case <-done:

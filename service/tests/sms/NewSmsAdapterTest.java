@@ -20,7 +20,37 @@ public final class NewSmsAdapterTest {
     void receive(int id,boolean report){sms.received(event(id,report));rt.worker.runReady();}
     void ack(int index,int result){sms.acknowledgeSms(deliveries.get(index).token,0,result);drain();}
   }
-  public static void main(String[] ignored){outbound();gate();inbound();history();centre();System.out.println("PASS NewSmsAdapterTest: "+checks+" assertions");}
+  public static void main(String[] ignored){outbound();gate();inbound();history();centre();imsRouting();System.out.println("PASS NewSmsAdapterTest: "+checks+" assertions");}
+  static void imsRouting(){
+    Env o2=new Env(true);
+    o2.rt.binding.sim.policy.homePlmn="23410";
+    o2.rt.psi="sip:service@ims.example";
+    o2.sms.sendSms(1,1,"3gpp","03912143",false,submit());o2.drain();
+    eq(1,o2.rt.reads);eq("03912143",o2.rt.binding.engine.centre);
+    eq(o2.rt.psi,o2.rt.binding.engine.psi);
+    eq(Arrays.asList("SMS_RP_ACK"),o2.rt.diagnostics);
+    o2.rt.psi="";
+    o2.submit(2,submit());o2.drain();
+    eq(2,o2.rt.reads);eq("",o2.rt.binding.engine.psi);
+    Env other=new Env(true);
+    other.sms.sendSms(1,1,"3gpp","03912143",false,submit());other.drain();
+    eq(0,other.rt.reads);eq("",other.rt.binding.engine.psi);
+    Env changed=new Env(true);
+    RuntimeController.Binding before=changed.rt.binding;
+    changed.rt.switchDuringRead=true;
+    changed.submit(1,submit());changed.drain();
+    eq(0,before.engine.calls);eq(0,changed.rt.binding.engine.calls);
+    eq(Arrays.asList("SMS_BINDING_CHANGED"),changed.rt.diagnostics);
+    for(String code:Arrays.asList("SMS_SIP_401_NO_CHALLENGE","SMS_SIP_407_NO_CHALLENGE",
+        "SMS_RP_TIMEOUT","SMS_PSI_INVALID","SMS_RP_ERROR_21","SMS_SIP_403","SMS_SUBMIT_UNKNOWN",
+        "SMS_SIP_401 private","SMS_RP_ERROR_99999","SIP_INVITE_403")){
+      Env rejected=new Env(true);rejected.rt.binding.engine.failure=new RuntimeException(code);
+      rejected.submit(1,submit());rejected.drain();rejected.submit(1,submit());rejected.drain();
+      eq(1,rejected.rt.binding.engine.calls);eq(Arrays.asList("1:false"),rejected.results);
+      eq(Arrays.asList(code.contains("private")||code.endsWith("99999")||code.startsWith("SIP_")
+          ?"SMS_SUBMIT_FAILED":code),rejected.rt.diagnostics);
+    }
+  }
   static byte[] submit(){return new byte[]{0x61,7,4,(byte)0x91,0x21,0x43,0,4,7,5,0,3,8,2,1,(byte)0xff};}
   static byte[] inboundPdu(){return new byte[]{0,0,4,(byte)0x91,0x21,0x43,0,4,0x62,0x21,0x10,0,0,0,0,1,(byte)0xff};}
   static Map<String,Object> event(int n,boolean report){Map<String,Object> m=new HashMap<>();m.put("smsId",String.format("%064x",n));m.put("pdu",Base64.getEncoder().encodeToString(inboundPdu()));m.put("statusReport",report);return m;}

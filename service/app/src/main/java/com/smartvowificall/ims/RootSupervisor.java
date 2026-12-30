@@ -6,6 +6,7 @@ import android.net.LocalSocketAddress;
 import com.smartvowificall.ims.engine.EngineSession;
 import com.smartvowificall.ims.policy.PolicyEngine;
 import com.smartvowificall.ims.root.RootDaemonProtocol;
+import com.smartvowificall.ims.sms.SmsServiceCentre;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
@@ -193,11 +194,19 @@ final class RootSupervisor {
     return new JSONObject(helper(sb.toString()));
   }
 
-  String readSmsc(Sim sim) throws Exception {
-    JSONObject result=identityCall("smsc-read",String.valueOf(sim.policy.subId),String.valueOf(sim.policy.slotId));
-    String centre=result.optString("smsc","");
-    if(!result.optBoolean("ok")||!centre.matches("\\+?[0-9]{3,20}"))throw new IOException("SMS_SMSC_UNAVAILABLE");
-    return centre;
+  SmsServiceCentre readSmsc(Sim sim, String supplied) throws Exception {
+    boolean read = SmsServiceCentre.needsAddress(supplied);
+    JSONObject result = identityCall("smsc-read", String.valueOf(sim.policy.subId),
+        String.valueOf(sim.policy.slotId), sim.policy.simKey, read ? "address" : "psi");
+    if (!result.optBoolean("ok")) {
+      String code = result.optString("code");
+      if ("SUBSCRIPTION_CHANGED".equals(code)) throw new IOException("SMS_BINDING_CHANGED");
+      if ("SMS_PSI_INVALID".equals(code)) throw new IOException(code);
+      throw new IOException("SMS_SMSC_UNAVAILABLE");
+    }
+    String centre = read ? result.optString("smsc","") : supplied;
+    if (read && !centre.matches("\\+?[0-9]{3,20}")) throw new IOException("SMS_SMSC_UNAVAILABLE");
+    return new SmsServiceCentre(centre, result.optString("smscPsi",""));
   }
   String helper(String args) throws Exception {
     return run("CLASSPATH=" + quote(context.getApplicationInfo().sourceDir)

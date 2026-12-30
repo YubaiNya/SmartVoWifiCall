@@ -13,7 +13,7 @@
 <br>
 
 <p>
-  <a href="https://github.com/YubaiNya/SmartVoWifiCall/releases"><img src="https://img.shields.io/badge/Release-v0.6.3--dev-0071E3?style=flat" alt="Release v0.6.3-dev"></a>
+  <a href="https://github.com/YubaiNya/SmartVoWifiCall/releases"><img src="https://img.shields.io/badge/Version-v0.6.11--dev-0071E3?style=flat" alt="Version v0.6.11-dev"></a>
   <img src="https://img.shields.io/badge/Android-14%E2%80%9317%20Root-1D1D1F?style=flat" alt="Android 14-17 Root">
   <img src="https://img.shields.io/badge/Engine-Pure%20Go%20Self--Owned-00ADD8?style=flat&logo=go&logoColor=white" alt="Pure Go Self-Owned Engine">
   <a href="https://github.com/YubaiNya/SmartVoWifiCall/issues"><img src="https://img.shields.io/github/issues/YubaiNya/SmartVoWifiCall?label=Issues&color=6E6E73&style=flat" alt="Issues"></a>
@@ -130,6 +130,12 @@ SmartVoWifiCall 内置可选的脱敏日志上报与本地导出能力，全部�
 ## 更新日志
 
 > 完整更新记录同步维护于 [UpLog.md](./UpLog.md)（详细技术验证见 [VERSION_HISTORY.md](./VERSION_HISTORY.md)）。
+
+### `v0.6.11-dev`（2026-12-15）— 英国 O2 和 giffgaff 注册与短信处理
+
+- 对运营商编码 23410 同时请求 IPv4 和 IPv6，注册时协商 IMS IPsec 保护。
+- 发送短信时优先读取当前 SIM 的 IMS 短信服务地址。遇到无认证挑战的拒绝或提交结果不明时，不自动重发或改走蜂窝。
+- 诊断日志区分网络拒绝、提交超时和短信中心确认。已通过离线模拟，真实网络的短信外发和送达仍需验证。
 
 ### `v0.6.3-dev`（2026-11-26）— CTExcel 注册修复
 

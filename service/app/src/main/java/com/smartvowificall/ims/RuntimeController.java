@@ -9,6 +9,7 @@ import com.smartvowificall.ims.clash.*;
 import com.smartvowificall.ims.engine.*;
 import com.smartvowificall.ims.network.*;
 import com.smartvowificall.ims.policy.*;
+import com.smartvowificall.ims.sms.SmsServiceCentre;
 import com.smartvowificall.ims.telemetry.*;
 import java.io.OutputStream;
 import java.io.IOException;
@@ -188,11 +189,36 @@ final class RuntimeController {
       prefs.edit().putString(key, node).commit();
   }
   void smsDiagnostic(int slot,String stage,String code) {
-    events.record("I","sms","slot="+slot+" stage="+stage+" code="+code);
+    String hint;
+    switch (code) {
+      case "SMS_SIP_401_NO_CHALLENGE":
+      case "SMS_SIP_407_NO_CHALLENGE":
+        hint = "运营商拒绝了本次提交，未提供可回应的认证信息。未重发。"; break;
+      case "SMS_RP_TIMEOUT":
+      case "SMS_SUBMIT_UNKNOWN":
+      case "SMS_NOT_CONFIRMED":
+        hint = "短信提交结果未知。请先确认对方是否收到，以免重复计费。"; break;
+      case "SMS_PSI_INVALID":
+        hint = "当前卡的 IMS 短信服务地址不受支持，已停止发送。"; break;
+      case "SMS_PROTECTION_REQUIRED":
+        hint = "IMS 安全连接尚未就绪，已停止发送。"; break;
+      case "SMS_SMSC_UNAVAILABLE":
+      case "SMS_SMSC_REQUIRED":
+      case "SMS_SMSC_INVALID":
+        hint = "无法获取有效的短信中心号码。"; break;
+      case "SMS_BINDING_CHANGED":
+        hint = "卡片或注册状态已发生变化，已停止发送。"; break;
+      case "SMS_RP_ACK":
+        hint = "短信中心已确认接收提交，收件人送达状态仍需单独确认。"; break;
+      default:
+        hint = code.startsWith("SMS_RP_ERROR_") ? "短信中心返回了错误。" : "";
+    }
+    events.record("SMS_RP_ACK".equals(code) ? "I" : "W","sms",
+        "slot="+slot+" stage="+stage+" code="+code+(hint.isEmpty() ? "" : " "+hint));
   }
-  String readSmsc(Binding binding) throws Exception {
+  SmsServiceCentre readSmsc(Binding binding, String supplied) throws Exception {
     if(bindings.get(binding.sim.policy.slotId)!=binding)throw new java.io.IOException("SMS_BINDING_CHANGED");
-    return root.readSmsc(binding.sim);
+    return root.readSmsc(binding.sim, supplied);
   }
   void retryNow() {
     policyWorker.execute(() -> {

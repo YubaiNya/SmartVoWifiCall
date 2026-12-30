@@ -2,6 +2,7 @@ package com.smartvowificall.ims;
 
 import java.util.*;
 import java.util.concurrent.*;
+import com.smartvowificall.ims.sms.SmsServiceCentre;
 
 final class NewMmTelFeature {
     final int slot = 0;
@@ -16,9 +17,17 @@ final class RuntimeController {
     final Executor binderExecutor = Runnable::run;
     volatile boolean allowed = true;
     Binding binding = new Binding("SIM-A");
-    void smsDiagnostic(int slot,String stage,String code) {}
+    final List<String> diagnostics = new ArrayList<>();
+    String psi = "";
+    int reads;
+    boolean switchDuringRead;
+    void smsDiagnostic(int slot,String stage,String code) { diagnostics.add(code); }
     boolean billable() { return allowed; }
-    String readSmsc(Binding b) { return "+447700900000"; }
+    SmsServiceCentre readSmsc(Binding b, String supplied) {
+        reads++;
+        if (switchDuringRead) binding = new Binding("SIM-B");
+        return new SmsServiceCentre(SmsServiceCentre.needsAddress(supplied) ? "+447700900000" : supplied, psi);
+    }
     boolean billable(int slot) { return slot == 0 && allowed; }
     static final class Binding {
         final Sim sim;
@@ -27,16 +36,17 @@ final class RuntimeController {
         Binding(String key) { sim = new Sim(key); }
     }
     static final class Sim { final Policy policy; Sim(String key) { policy = new Policy(key); } }
-    static final class Policy { final String simKey; Policy(String key) { simKey = key; } }
+    static final class Policy { final String simKey; String homePlmn="23433"; Policy(String key) { simKey = key; } }
     static final class Engine {
         int calls, acknowledgements, lastResult;
-        String centre,lastId;
+        String centre,lastId,psi;
         byte[] pdu,report;
         boolean reject, sipOnly;
         RuntimeException failure;
         List<Map<String,Object>> pending=new ArrayList<>();
         Map<String,Object> getPendingSms() {Map<String,Object> r=new HashMap<>();r.put("messages",pending);return r;}
-        Map<String,Object> sendSmsPdu(String sc,byte[] bytes) {
+        Map<String,Object> sendSmsPdu(String sc,byte[] bytes,String identity) {
+            psi=identity;
             calls++;centre=sc;pdu=bytes.clone();if(failure!=null)throw failure;
             Map<String,Object> r=new HashMap<>();r.put("statusCode",202);r.put("rpAck",!reject&&!sipOnly);return r;
         }

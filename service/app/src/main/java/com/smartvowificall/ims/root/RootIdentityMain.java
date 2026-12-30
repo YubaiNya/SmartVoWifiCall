@@ -65,17 +65,21 @@ public final class RootIdentityMain {
       String mode = args == null || args.length == 0 ? "snapshot" : args[0];
       if (mode.equals("snapshot") && args.length <= 1)
         output = snapshot(rootContext());
-      else if(mode.equals("smsc-read") && args.length==3) {
+      else if (mode.equals("smsc-read") && args.length == 5) {
         Context context=rootContext();int sub=nonNegativeInt(args[1]),slot=nonNegativeInt(args[2]);
         Identity before=requireCurrentIdentity(context,sub,slot);
-        Object binder=Class.forName("android.os.ServiceManager").getMethod("getService",String.class).invoke(null,"isms");
-        Class<?> api=Class.forName("com.android.internal.telephony.ISms");
-        Object sms=Class.forName("com.android.internal.telephony.ISms$Stub").getMethod("asInterface",IBinder.class).invoke(null,binder);
-        Object value=api.getMethod("getSmscAddressFromIccEfForSubscriber",int.class,String.class).invoke(sms,sub,context.getOpPackageName());
-        if(!before.iccid.equals(requireCurrentIdentity(context,sub,slot).iccid))throw new Failure("SUBSCRIPTION_CHANGED");
-        String centre=com.smartvowificall.ims.sms.SmsServiceCentre.normalize(value instanceof String?(String)value:null);
-        if(!centre.matches("\\+?[0-9]{3,20}"))throw new Failure("SMS_SMSC_UNAVAILABLE");
-        output=new JSONObject().put("ok",true).put("smsc",centre);
+        if (!sha256(before.iccid).equals(args[3])) throw new Failure("SUBSCRIPTION_CHANGED");
+        String centre = "";
+        if ("address".equals(args[4])) {
+          Object value = binderCall("isms", "com.android.internal.telephony.ISms",
+              "getSmscAddressFromIccEfForSubscriber", new Class<?>[] {int.class, String.class},
+              new Object[] {sub, context.getOpPackageName()});
+          centre = com.smartvowificall.ims.sms.SmsServiceCentre.normalize(value instanceof String ? (String)value : null);
+          if (centre.isEmpty()) throw new Failure("SMS_SMSC_UNAVAILABLE");
+        } else if (!"psi".equals(args[4])) throw new Failure("INVALID_ARGUMENT");
+        String psi = "23410".equals(before.homePlmn) ? readSmscIdentity(sub) : "";
+        if (!before.sameIdentity(requireCurrentIdentity(context,sub,slot))) throw new Failure("SUBSCRIPTION_CHANGED");
+        output = new JSONObject().put("ok",true).put("smsc",centre).put("smscPsi",psi);
       }
       else if (mode.equals("install-check") && args.length == 1) {
         JSONObject current = snapshot(rootContext());
@@ -897,6 +901,28 @@ public final class RootIdentityMain {
   private static int subscriptionMapping(String method, int subId) throws Exception {
     return (Integer) binderCall("isub", "com.android.internal.telephony.ISub", method,
         new Class<?>[] {int.class}, new Object[] {subId});
+  }
+
+  // Same subscription-specific ISIM / USIM order as Android SmsManager.getSmscIdentity().
+  // The optional EF is not available on every Android release or subscription.
+  private static String readSmscIdentity(int subId) throws Failure {
+    for (int appType : new int[] {TelephonyManager.APPTYPE_ISIM, TelephonyManager.APPTYPE_USIM}) {
+      Object uri;
+      try {
+        uri = binderCall("iphonesubinfo", "com.android.internal.telephony.IPhoneSubInfo",
+            "getSmscIdentity", new Class<?>[] {int.class, int.class}, new Object[] {subId, appType});
+      } catch (NoSuchMethodException unavailable) {
+        return "";
+      } catch (Exception unavailable) {
+        continue;
+      }
+      if (!(uri instanceof android.net.Uri)) continue;
+      String value = uri.toString();
+      if (value.isEmpty()) continue;
+      if (value.length() > 255 || !value.matches("[!-~]+")) throw new Failure("SMS_PSI_INVALID");
+      return value;
+    }
+    return "";
   }
 
   private static String currentIccid(int subId) throws Exception {

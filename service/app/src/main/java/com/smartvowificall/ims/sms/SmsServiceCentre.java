@@ -3,9 +3,18 @@ package com.smartvowificall.ims.sms;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** Read-only normalization of the plain or +CSCA address returned by the modem. */
+/** Per-send data only. The IMS service identity and RP address are distinct. */
 public final class SmsServiceCentre {
-  private SmsServiceCentre() {}
+  public final String address;
+  public final String psi;
+  public SmsServiceCentre(String address, String psi) {
+    this.address = address;
+    this.psi = psi;
+  }
+  @Override public String toString() { return "SmsServiceCentre[redacted]"; }
+  public static boolean needsAddress(String value) {
+    return value == null || value.isEmpty() || "00".equals(value);
+  }
   private static final Pattern AT=Pattern.compile("\"(\\+?[0-9]{3,20})\"\\s*,\\s*(129|145)");
   public static String normalize(String value) {
     if(value==null)return "";
