@@ -361,11 +361,16 @@ final class RootSupervisor {
     for(String name:ambiguous)owners.remove(name);
     return owners;
   }
-  // This getter is the effective carrier configuration, not manual-override provenance.
+  // Returns the slot's explicit MMTel IMS override. A package that is only the carrier-config
+  // default (config_ims_package_override_string, e.g. Google IMS) is reported as "" so the slot
+  // is treated as unconfigured; restoring clears the override back to that same default.
   String currentOverride(int slot) throws Exception {
     if (slot < 0 || slot > 7)
       throw new IOException("INVALID_SLOT");
-    String value = run("cmd phone ims get-ims-service -s " + slot + " -c -f 1").trim();
+    JSONObject response = identityCall("ims-current", String.valueOf(slot));
+    if (!response.optBoolean("ok"))
+      throw new IOException(response.optString("code", "IMS_CONFIG_UNKNOWN"));
+    String value = response.optString("package", "").trim();
     if (!value.isEmpty() && !value.matches("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+"))
       throw new IOException("IMS_CONFIG_UNKNOWN");
     return value;

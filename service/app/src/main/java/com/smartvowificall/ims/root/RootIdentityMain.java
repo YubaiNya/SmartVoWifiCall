@@ -6,8 +6,10 @@ import android.content.ContextWrapper;
 import android.content.Intent;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PersistableBundle;
 import android.os.Process;
 import android.system.Os;
+import android.telephony.CarrierConfigManager;
 import android.telephony.SubscriptionInfo;
 import android.telephony.SubscriptionManager;
 import android.telephony.TelephonyManager;
@@ -131,6 +133,15 @@ public final class RootIdentityMain {
           output = bindIms(
               rootContext(), nonNegativeInt(args[1]), nonNegativeInt(args[2]), args[3], args[4]);
         }
+      } else if (mode.equals("ims-current") && args.length == 2) {
+        Context context = rootContext();
+        int slot = nonNegativeInt(args[1]);
+        if (slot > 7) throw new Failure("INVALID_SLOT");
+        output = new JSONObject()
+                     .put("ok", true)
+                     .put("code", "IMS_CURRENT")
+                     .put("package",
+                         imsExplicitOverride(context, slot, -1, 1, imsPackage(slot, 1)));
       } else if (mode.equals("voice-service-override") && args.length == 6) {
         if (!"true".equals(args[5]) && !"false".equals(args[5]))
           throw new Failure("INVALID_ARGUMENT");
@@ -314,6 +325,48 @@ public final class RootIdentityMain {
     return result;
   }
 
+  /**
+   * Carrier-config defaults for the subscription: generic, MMTel-specific and RCS-specific
+   * package overrides. Any read failure yields empty defaults, which keeps the strict
+   * "any other bound package is a third-party override" behavior.
+   */
+  private static String[] carrierImsDefaults(Context context, int subId) {
+    String generic = "", mmtel = "", rcs = "";
+    try {
+      CarrierConfigManager manager = context.getSystemService(CarrierConfigManager.class);
+      PersistableBundle config = manager == null || subId < 0 ? null : manager.getConfigForSubId(subId);
+      if (config != null) {
+        generic = trimmed(config.getString(ImsCarrierOverride.KEY_IMS_PACKAGE));
+        mmtel = trimmed(config.getString(ImsCarrierOverride.KEY_MMTEL_PACKAGE));
+        rcs = trimmed(config.getString(ImsCarrierOverride.KEY_RCS_PACKAGE));
+      }
+    } catch (Throwable ignored) {
+    }
+    return new String[] {generic, mmtel, rcs};
+  }
+
+  private static String trimmed(String value) {
+    return value == null ? "" : value.trim();
+  }
+
+  /** Effective bound package with a pure carrier-config default masked to "" (no override). */
+  private static String imsExplicitOverride(
+      Context context, int slot, int subId, int feature, String effective) throws Exception {
+    if (effective.isEmpty()) return "";
+    int sub = subId;
+    if (sub < 0) {
+      try {
+        sub = currentSubForSlot(context, slot);
+      } catch (Failure ambiguous) {
+        return effective;
+      }
+    }
+    if (sub < 0) return effective;
+    String[] defaults = carrierImsDefaults(context, sub);
+    return ImsCarrierOverride.explicitOverride(effective,
+        ImsCarrierOverride.carrierDefault(feature, defaults[0], defaults[1], defaults[2]));
+  }
+
   private static void setMmTel(int slot, String packageName) throws Exception {
     Object accepted;
     try {
@@ -433,7 +486,10 @@ public final class RootIdentityMain {
         || new File("/data/adb/smartvowificall_ims/rollback-pending").exists())
       throw new Failure("MODULE_DISABLED_OR_ROLLBACK");
     File journalFile = imsJournal(slot);
-    String f0 = imsPackage(slot, 0), previous = imsPackage(slot, 1), f2 = imsPackage(slot, 2);
+    String f0 = imsPackage(slot, 0), bound = imsPackage(slot, 1), f2 = imsPackage(slot, 2);
+    // A package named only by this slot's carrier config (e.g. Google IMS) is a default, not a
+    // third-party override: taking MMTel over still restores to that same default.
+    String previous = imsExplicitOverride(context, slot, subId, 1, bound);
     if (!previous.isEmpty() && !previous.equals(IMS_PACKAGE))
       throw new Failure("OTHER_CARRIER_OVERRIDE_PRESENT");
     requireIdle(context);
