@@ -152,7 +152,10 @@ final class RootSupervisor {
     }
   }
 
-  private void triggerDaemonBootstrapAsync() {
+  private void triggerDaemonBootstrapAsync() { triggerDaemonBootstrapAsync(false); }
+
+  /** Restart a live daemon that predates the installed APK so it loads the current helper. */
+  private void triggerDaemonBootstrapAsync(boolean restart) {
     long now = System.currentTimeMillis();
     long prev = LAST_DAEMON_BOOTSTRAP_MS.get();
     if (now - prev < 30_000L || !LAST_DAEMON_BOOTSTRAP_MS.compareAndSet(prev, now)) return;
@@ -161,12 +164,19 @@ final class RootSupervisor {
         int myUid = android.os.Process.myUid();
         String apk = context.getApplicationInfo().sourceDir;
         String sock = quote(RootDaemonProtocol.DEFAULT_SOCKET_PATH);
+        String stop = restart
+            ? "for c in /proc/[0-9]*/cmdline; do [ -r \"$c\" ] || continue; "
+              + "case \"$(tr '\\000' ' ' < \"$c\" 2>/dev/null)\" in "
+              + "app_process*com.smartvowificall.ims.root.RootDaemonMain*) "
+              + "p=${c#/proc/}; p=${p%/cmdline}; kill -9 \"$p\" 2>/dev/null || :;; esac; done; "
+              + "rm -f \"$SOCK\" \"$BASE/run/root-daemon.pid\" \"$BASE/run/root-daemon.owner\"; sleep 0.2; "
+            : "";
         String cmd = "BASE=/data/adb/smartvowificall_ims; SOCK=" + sock + "; UID=" + myUid + "; "
             + "mkdir -p \"$BASE/run\" /data/local/tmp/smartvowificall; "
-            + "chmod 0711 /data/local/tmp/smartvowificall; "
+            + "chmod 0711 /data/local/tmp/smartvowificall; " + stop
             + "alive=0; for c in /proc/[0-9]*/cmdline; do [ -r \"$c\" ] || continue; "
             + "case \"$(tr '\\000' ' ' < \"$c\" 2>/dev/null)\" in "
-            + "*com.smartvowificall.ims.root.RootDaemonMain*) alive=1; break;; esac; done; "
+            + "app_process*com.smartvowificall.ims.root.RootDaemonMain*) alive=1; break;; esac; done; "
             + "if [ \"$alive\" = 1 ] && [ -S \"$SOCK\" ]; then "
             + "chown \"0:$UID\" \"$SOCK\" 2>/dev/null || :; chmod 0660 \"$SOCK\" 2>/dev/null || :; "
             + "elif [ \"$alive\" = 0 ]; then "
@@ -183,13 +193,17 @@ final class RootSupervisor {
   private JSONObject identityCall(String... args) throws Exception {
     try {
       JSONObject res = callDaemon("identity", Arrays.asList(args), null);
-      if (res.optBoolean("ok", false)
-          || (!"IDENTITY_UNAVAILABLE".equals(res.optString("code"))
-              && !"SERVICE_UNAVAILABLE".equals(res.optString("code")))) {
+      String code = res.optString("code", "");
+      if (res.optBoolean("ok", false)) return res;
+      if (!"IDENTITY_UNAVAILABLE".equals(code) && !"SERVICE_UNAVAILABLE".equals(code)
+          && !"INVALID_ARGUMENT".equals(code)) {
         return res;
       }
-    } catch (IOException ignored) {
-      triggerDaemonBootstrapAsync();
+      // A resident daemon from an older APK does not know newer identity modes. Route this call
+      // through the updated helper and replace the stale daemon for subsequent calls.
+      if ("INVALID_ARGUMENT".equals(code)) triggerDaemonBootstrapAsync(true);
+    } catch (IOException error) {
+      triggerDaemonBootstrapAsync("INVALID_ARGUMENT".equals(error.getMessage()));
     }
     StringBuilder sb = new StringBuilder();
     for (int i = 0; i < args.length; i++) {
