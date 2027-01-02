@@ -273,11 +273,7 @@ func ResolveHostIPv4AllOnInterface(ctx context.Context, host, dnsServer, iface s
 	}
 	if strings.TrimSpace(dnsServer) == "" {
 		if egress.HasAndroidResolver() {
-			ip, err := egress.ResolveAndroid(ctx, host, iface)
-			if err != nil {
-				return nil, err
-			}
-			return []net.IP{ip}, nil
+			return egress.ResolveAndroidAll(ctx, host, iface)
 		}
 		addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 		if err != nil {
