@@ -143,3 +143,37 @@ func TestResolveHostIPv4OverUDP(t *testing.T) {
 		t.Fatalf("expected 203.0.113.9, got %s", ip.String())
 	}
 }
+
+func TestResolveHostIPv4AllPreservesAnswerOrder(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+
+	go func() {
+		buf := make([]byte, 512)
+		n, addr, err := pc.ReadFrom(buf)
+		if err != nil || n < 12 {
+			return
+		}
+		var ans bytes.Buffer
+		ans.Write(buf[0:2])                                               // TXID
+		ans.Write([]byte{0x81, 0x80, 0x00, 0x01, 0x00, 0x03, 0, 0, 0, 0}) // 3 answers
+		ans.Write(buf[12:n])                                              // Echo question
+		ans.Write([]byte{0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4, 31, 94, 76, 1})
+		ans.Write([]byte{0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4, 31, 94, 76, 6})
+		ans.Write([]byte{0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4, 31, 94, 76, 1})
+		_, _ = pc.WriteTo(ans.Bytes(), addr)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	ips, err := ResolveHostIPv4AllOnInterface(ctx, "epdg.epc.mnc033.mcc234.pub.3gppnetwork.org", pc.LocalAddr().String(), "")
+	if err != nil {
+		t.Fatalf("ResolveHostIPv4AllOnInterface failed: %v", err)
+	}
+	if len(ips) != 2 || ips[0].String() != "31.94.76.1" || ips[1].String() != "31.94.76.6" {
+		t.Fatalf("expected ordered unique addresses [31.94.76.1 31.94.76.6], got %v", ips)
+	}
+}

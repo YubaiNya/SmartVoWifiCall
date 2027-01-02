@@ -254,27 +254,42 @@ func ResolveHostIPv4(ctx context.Context, host, dnsServer string) (net.IP, error
 }
 
 func ResolveHostIPv4OnInterface(ctx context.Context, host, dnsServer, iface string) (net.IP, error) {
+	ips, err := ResolveHostIPv4AllOnInterface(ctx, host, dnsServer, iface)
+	if err != nil {
+		return nil, err
+	}
+	return ips[0], nil
+}
+
+// ResolveHostIPv4AllOnInterface returns every unique IPv4 address for host in DNS answer order.
+// ePDG pools publish several gateways in one RRset and an individual address can reject
+// IKE_SA_INIT, so callers may fail over to the next address without re-querying DNS.
+func ResolveHostIPv4AllOnInterface(ctx context.Context, host, dnsServer, iface string) ([]net.IP, error) {
 	if ip := net.ParseIP(strings.TrimSpace(host)); ip != nil {
 		if v4 := ip.To4(); v4 != nil {
-			return v4, nil
+			return []net.IP{v4}, nil
 		}
-		return ip, nil
+		return []net.IP{ip}, nil
 	}
 	if strings.TrimSpace(dnsServer) == "" {
 		if egress.HasAndroidResolver() {
-			return egress.ResolveAndroid(ctx, host, iface)
+			return egress.ResolveAndroidAll(ctx, host, iface)
 		}
 		addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 		if err != nil {
 			return nil, err
 		}
+		var ips []net.IP
 		for _, a := range addrs {
 			if v4 := a.IP.To4(); v4 != nil {
-				return v4, nil
+				ips = append(ips, v4)
 			}
 		}
+		if len(ips) > 0 {
+			return ips, nil
+		}
 		if len(addrs) > 0 {
-			return addrs[0].IP, nil
+			return []net.IP{addrs[0].IP}, nil
 		}
 		return nil, errors.New("DNS_NO_RECORD")
 	}
@@ -282,7 +297,7 @@ func ResolveHostIPv4OnInterface(ctx context.Context, host, dnsServer, iface stri
 	if _, _, err := net.SplitHostPort(dnsTarget); err != nil {
 		dnsTarget = net.JoinHostPort(dnsServer, "53")
 	}
-	return resolveAOverUDPOnInterface(ctx, host, dnsTarget, iface)
+	return resolveAllAOverUDPOnInterface(ctx, host, dnsTarget, iface)
 }
 
 func resolveAOverUDP(ctx context.Context, host, dnsAddr string) (net.IP, error) {
@@ -290,6 +305,14 @@ func resolveAOverUDP(ctx context.Context, host, dnsAddr string) (net.IP, error) 
 }
 
 func resolveAOverUDPOnInterface(ctx context.Context, host, dnsAddr, iface string) (net.IP, error) {
+	ips, err := resolveAllAOverUDPOnInterface(ctx, host, dnsAddr, iface)
+	if err != nil {
+		return nil, err
+	}
+	return ips[0], nil
+}
+
+func resolveAllAOverUDPOnInterface(ctx context.Context, host, dnsAddr, iface string) ([]net.IP, error) {
 	var tx [2]byte
 	_, _ = rand.Read(tx[:])
 	txID := binary.BigEndian.Uint16(tx[:])
@@ -353,6 +376,8 @@ func resolveAOverUDPOnInterface(ctx context.Context, host, dnsAddr, iface string
 			return nil, errors.New("DNS_PARSE_ERROR")
 		}
 	}
+	var ips []net.IP
+	seen := make(map[[4]byte]bool, an)
 	for i := 0; i < an; i++ {
 		off, err = skipDNSName(buf, off, n)
 		if err != nil {
@@ -369,16 +394,24 @@ func resolveAOverUDPOnInterface(ctx context.Context, host, dnsAddr, iface string
 			return nil, errors.New("DNS_PARSE_ERROR")
 		}
 		if rtype == 1 && rclass == 1 && rdlen == 4 {
-			ip := make(net.IP, 4)
-			copy(ip, buf[off:off+4])
+			var key [4]byte
+			copy(key[:], buf[off:off+4])
+			ip := net.IPv4(key[0], key[1], key[2], key[3])
 			if ip.IsLoopback() || ip.IsUnspecified() {
-				return nil, fmt.Errorf("DNS_LOOPBACK_OR_UNSPECIFIED_%s", ip.String())
+				if len(ips) == 0 {
+					return nil, fmt.Errorf("DNS_LOOPBACK_OR_UNSPECIFIED_%s", ip.String())
+				}
+			} else if !seen[key] {
+				seen[key] = true
+				ips = append(ips, ip)
 			}
-			return ip, nil
 		}
 		off += rdlen
 	}
-	return nil, errors.New("DNS_NO_A_RECORD")
+	if len(ips) == 0 {
+		return nil, errors.New("DNS_NO_A_RECORD")
+	}
+	return ips, nil
 }
 
 func skipDNSName(buf []byte, off, limit int) (int, error) {

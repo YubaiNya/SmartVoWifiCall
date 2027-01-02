@@ -223,32 +223,16 @@ func (e *Engine) supervisorLoop() {
 	}
 }
 
-func (e *Engine) connectOnce() error {
-	ctx, cancel := context.WithTimeout(e.ctx, 35*time.Second)
-	defer cancel()
+type epdgEndpoint struct {
+	ip       string
+	epdgAddr string
+	nattAddr string
+}
 
-	e.setStates("CONNECTING", "CONNECTING")
-	iface, err := e.opts.Config.InterfaceName()
-	if err != nil {
-		return err
-	}
-	epdgAddr := e.opts.Config.EPDGAddr
-	nattAddr := ""
-	if epdgAddr == "" {
-		e.observe(behavior.Discovery, "DNS_QUERY_STARTED")
-		ip, err := config.ResolveHostIPv4OnInterface(ctx, e.opts.Config.EffectiveEPDG(), e.opts.Config.DNS, iface)
-		if err != nil {
-			return fmt.Errorf("EPDG_DNS_FAILED: %w", err)
-		}
-		epdgAddr = net.JoinHostPort(ip.String(), fmt.Sprintf("%d", e.opts.EPDGPort))
-		nattAddr = net.JoinHostPort(ip.String(), fmt.Sprintf("%d", e.opts.NattPort))
-		e.mu.Lock()
-		e.epdgIP = ip.String()
-		e.mu.Unlock()
-	} else {
-		nattAddr = epdgAddr
-	}
-
+// connectEndpoints tries the resolved ePDG addresses in DNS answer order. A responder that
+// rejects IKE_SA_INIT with error notifies is only refusing that address; the same request is
+// retried against the next address before the attempt is reported as failed.
+func (e *Engine) connectEndpoints(ctx context.Context, iface string, endpoints []epdgEndpoint) (*ikev2.Client, epdgEndpoint, error) {
 	candidates := e.opts.Config.CandidateEAPIdentities()
 	e.mu.Lock()
 	prefIdx := e.preferredAuthProfile
@@ -263,49 +247,94 @@ func (e *Engine) connectOnce() error {
 			order = append(order, i)
 		}
 	}
-
-	var ikeCli *ikev2.Client
+	hint, _ := config.LookupCarrierHint(e.opts.Config.MCC, e.opts.Config.MNC)
 	e.observe(behavior.IKEConnecting, "IKE_CONNECT_STARTED")
 	var lastErr error
-	hint, _ := config.LookupCarrierHint(e.opts.Config.MCC, e.opts.Config.MNC)
-	for step, idx := range order {
-		cand := candidates[idx]
-		cli, err := ikev2.Connect(ctx, ikev2.SessionConfig{
-			Interface:      iface,
-			EPDGAddr:       epdgAddr,
-			NATTAddr:       nattAddr,
-			EAPIdentity:    cand.Identity,
-			APN:            cand.APN,
-			IMEI:           e.opts.Config.IMEI,
-			ProfileTag:     cand.Tag,
-			Slot:           e.opts.Config.Slot,
-			ICCID:          e.opts.Config.ICCID,
-			SimAuth:        e.simAuth,
-			Logger:         e.logger,
-			PreferIPv6:     hint.PreferIPv6,
-			DualStackIMS:   hint.DualStackIMS,
-			ProxyTransport: e.opts.Config.Transport == "iface:wfctun0" || e.opts.Config.Transport == "iface:wfctun1",
-		})
-		if err == nil {
-			ikeCli = cli
-			e.mu.Lock()
-			e.preferredAuthProfile = idx
-			e.mu.Unlock()
-			e.logger.Info("engine", "IKEv2 session established", map[string]any{
-				"profile": cand.Tag,
+	for ei, ep := range endpoints {
+		retryNextAddress := false
+		for step, idx := range order {
+			cand := candidates[idx]
+			cli, err := ikev2.Connect(ctx, ikev2.SessionConfig{
+				Interface:      iface,
+				EPDGAddr:       ep.epdgAddr,
+				NATTAddr:       ep.nattAddr,
+				EAPIdentity:    cand.Identity,
+				APN:            cand.APN,
+				IMEI:           e.opts.Config.IMEI,
+				ProfileTag:     cand.Tag,
+				Slot:           e.opts.Config.Slot,
+				ICCID:          e.opts.Config.ICCID,
+				SimAuth:        e.simAuth,
+				Logger:         e.logger,
+				PreferIPv6:     hint.PreferIPv6,
+				DualStackIMS:   hint.DualStackIMS,
+				ProxyTransport: e.opts.Config.Transport == "iface:wfctun0" || e.opts.Config.Transport == "iface:wfctun1",
 			})
-			break
+			if err == nil {
+				e.mu.Lock()
+				e.preferredAuthProfile = idx
+				e.mu.Unlock()
+				e.logger.Info("engine", "IKEv2 session established", map[string]any{
+					"profile": cand.Tag,
+				})
+				return cli, ep, nil
+			}
+			lastErr = err
+			if ikev2.IsAuthFailed(err) && step+1 < len(order) {
+				e.logger.Warn("engine", fmt.Sprintf("IKE_AUTH rejected on profile=%s (%v); trying next 3GPP NAI profile", cand.Tag, err), nil)
+				continue
+			}
+			if ikev2.IsInitRejected(err) && ei+1 < len(endpoints) {
+				e.logger.Warn("engine", fmt.Sprintf("ePDG address %d/%d rejected IKE_SA_INIT (%v); trying next address", ei+1, len(endpoints), err), nil)
+				retryNextAddress = true
+				break
+			}
+			return nil, ep, err
 		}
-		lastErr = err
-		if ikev2.IsAuthFailed(err) && step+1 < len(order) {
-			e.logger.Warn("engine", fmt.Sprintf("IKE_AUTH rejected on profile=%s (%v); trying next 3GPP NAI profile", cand.Tag, err), nil)
-			continue
+		if !retryNextAddress {
+			return nil, ep, lastErr
 		}
+	}
+	return nil, epdgEndpoint{}, lastErr
+}
+
+func (e *Engine) connectOnce() error {
+	ctx, cancel := context.WithTimeout(e.ctx, 35*time.Second)
+	defer cancel()
+
+	e.setStates("CONNECTING", "CONNECTING")
+	iface, err := e.opts.Config.InterfaceName()
+	if err != nil {
 		return err
 	}
-	if ikeCli == nil {
-		return lastErr
+	var endpoints []epdgEndpoint
+	if epdgAddr := e.opts.Config.EPDGAddr; epdgAddr != "" {
+		endpoints = append(endpoints, epdgEndpoint{epdgAddr: epdgAddr, nattAddr: epdgAddr})
+	} else {
+		e.observe(behavior.Discovery, "DNS_QUERY_STARTED")
+		ips, err := config.ResolveHostIPv4AllOnInterface(ctx, e.opts.Config.EffectiveEPDG(), e.opts.Config.DNS, iface)
+		if err != nil {
+			return fmt.Errorf("EPDG_DNS_FAILED: %w", err)
+		}
+		for _, ip := range ips {
+			endpoints = append(endpoints, epdgEndpoint{
+				ip:       ip.String(),
+				epdgAddr: net.JoinHostPort(ip.String(), fmt.Sprintf("%d", e.opts.EPDGPort)),
+				nattAddr: net.JoinHostPort(ip.String(), fmt.Sprintf("%d", e.opts.NattPort)),
+			})
+		}
 	}
+
+	ikeCli, used, err := e.connectEndpoints(ctx, iface, endpoints)
+	if err != nil {
+		return err
+	}
+	if used.ip != "" {
+		e.mu.Lock()
+		e.epdgIP = used.ip
+		e.mu.Unlock()
+	}
+	hint, _ := config.LookupCarrierHint(e.opts.Config.MCC, e.opts.Config.MNC)
 
 	cfgRes := ikeCli.Config()
 	if cfgRes == nil || len(cfgRes.PCSCF) == 0 {

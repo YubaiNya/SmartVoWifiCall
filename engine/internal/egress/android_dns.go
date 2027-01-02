@@ -21,6 +21,16 @@ func HasAndroidResolver() bool {
 // ResolveAndroid uses Android Network DNS, including its configured DNS policy.
 // Every connection attempt gets a fresh network; no ePDG address is persisted.
 func ResolveAndroid(ctx context.Context, host, iface string) (net.IP, error) {
+	ips, err := ResolveAndroidAll(ctx, host, iface)
+	if err != nil {
+		return nil, err
+	}
+	return ips[0], nil
+}
+
+// ResolveAndroidAll returns every unique IPv4 address from the Android resolver in answer order
+// so callers can fail over when an individual ePDG address rejects IKE_SA_INIT.
+func ResolveAndroidAll(ctx context.Context, host, iface string) ([]net.IP, error) {
 	if iface == "" {
 		iface = "@system"
 	}
@@ -43,10 +53,23 @@ func ResolveAndroid(ctx context.Context, host, iface string) (net.IP, error) {
 	if json.Unmarshal(output.Bytes(), &reply) != nil || !reply.OK {
 		return nil, errors.New("ANDROID_DNS_FAILED")
 	}
+	var ips []net.IP
+	seen := make(map[[4]byte]bool, len(reply.Addresses))
 	for _, value := range reply.Addresses {
-		if ip := net.ParseIP(value); ip != nil && ip.To4() != nil {
-			return ip.To4(), nil
+		ip := net.ParseIP(value)
+		if ip == nil || ip.To4() == nil {
+			continue
 		}
+		var key [4]byte
+		copy(key[:], ip.To4())
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		ips = append(ips, ip.To4())
 	}
-	return nil, errors.New("DNS_NO_IPV4_RECORD")
+	if len(ips) == 0 {
+		return nil, errors.New("DNS_NO_IPV4_RECORD")
+	}
+	return ips, nil
 }
