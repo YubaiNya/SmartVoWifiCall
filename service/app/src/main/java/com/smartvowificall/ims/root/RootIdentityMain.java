@@ -128,20 +128,23 @@ public final class RootIdentityMain {
         if (!identity.iccid.equals(config.optString("iccid"))) throw new Failure("SUBSCRIPTION_CHANGED");
         requireRadioOff(identity);
         output = new JSONObject().put("ok", true).put("code", "EGRESS_CONFIRMED");
-      } else if (mode.equals("ims-bind") && args.length == 5) {
+      } else if (mode.equals("ims-bind") && (args.length == 5 || args.length == 6)) {
         try (ImsLock lock = new ImsLock()) {
-          output = bindIms(
-              rootContext(), nonNegativeInt(args[1]), nonNegativeInt(args[2]), args[3], args[4]);
+          output = bindIms(rootContext(), nonNegativeInt(args[1]), nonNegativeInt(args[2]),
+              args[3], args[4], args.length == 6 ? packageOrEmpty(args[5]) : null);
         }
-      } else if (mode.equals("ims-current") && args.length == 2) {
+      } else if (mode.equals("ims-current") && (args.length == 2 || args.length == 3)) {
         Context context = rootContext();
         int slot = nonNegativeInt(args[1]);
         if (slot > 7) throw new Failure("INVALID_SLOT");
+        String bound = imsPackage(slot, 1);
+        String carrierDefault = args.length == 3 ? packageOrEmpty(args[2])
+                                                 : carrierDefaultFor(context, slot, -1, 1);
         output = new JSONObject()
                      .put("ok", true)
                      .put("code", "IMS_CURRENT")
-                     .put("package",
-                         imsExplicitOverride(context, slot, -1, 1, imsPackage(slot, 1)));
+                     .put("package", ImsCarrierOverride.explicitOverride(bound, carrierDefault))
+                     .put("carrierDefault", carrierDefault);
       } else if (mode.equals("voice-service-override") && args.length == 6) {
         if (!"true".equals(args[5]) && !"false".equals(args[5]))
           throw new Failure("INVALID_ARGUMENT");
@@ -349,22 +352,40 @@ public final class RootIdentityMain {
     return value == null ? "" : value.trim();
   }
 
-  /** Effective bound package with a pure carrier-config default masked to "" (no override). */
-  private static String imsExplicitOverride(
-      Context context, int slot, int subId, int feature, String effective) throws Exception {
-    if (effective.isEmpty()) return "";
+  private static String packageOrEmpty(String value) {
+    String v = trimmed(value);
+    return v.matches("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+") ? v : "";
+  }
+
+  /**
+   * Carrier-config default IMS package for the slot. The root helper runs as package "root", and
+   * the phone process returns an empty carrier config for that caller, so the app process (which
+   * holds READ_PHONE_STATE) resolves the default and passes it in; this fallback only covers
+   * callers that can read CarrierConfig themselves.
+   */
+  private static String carrierDefaultFor(Context context, int slot, int subId, int feature)
+      throws Exception {
     int sub = subId;
     if (sub < 0) {
       try {
         sub = currentSubForSlot(context, slot);
       } catch (Failure ambiguous) {
-        return effective;
+        return "";
       }
     }
-    if (sub < 0) return effective;
+    if (sub < 0) return "";
     String[] defaults = carrierImsDefaults(context, sub);
-    return ImsCarrierOverride.explicitOverride(effective,
-        ImsCarrierOverride.carrierDefault(feature, defaults[0], defaults[1], defaults[2]));
+    return ImsCarrierOverride.carrierDefault(feature, defaults[0], defaults[1], defaults[2]);
+  }
+
+  /** Effective bound package with a pure carrier-config default masked to "" (no override). */
+  private static String imsExplicitOverride(Context context, int slot, int subId, int feature,
+      String effective, String suppliedDefault) throws Exception {
+    if (effective == null || effective.trim().isEmpty()) return "";
+    String carrierDefault = suppliedDefault != null
+        ? suppliedDefault
+        : carrierDefaultFor(context, slot, subId, feature);
+    return ImsCarrierOverride.explicitOverride(effective, carrierDefault);
   }
 
   private static void setMmTel(int slot, String packageName) throws Exception {
@@ -479,8 +500,8 @@ public final class RootIdentityMain {
     throw new Failure("IMS_RESTORE_VERIFY_FAILED");
   }
 
-  private static JSONObject bindIms(Context context, int subId, int slot, String key, String home)
-      throws Exception {
+  private static JSONObject bindIms(Context context, int subId, int slot, String key, String home,
+      String suppliedDefault) throws Exception {
     if (new File("/data/adb/modules/smartvowificall/disable").exists()
         || new File("/data/adb/modules/smartvowificall/remove").exists()
         || new File("/data/adb/smartvowificall_ims/rollback-pending").exists())
@@ -489,7 +510,7 @@ public final class RootIdentityMain {
     String f0 = imsPackage(slot, 0), bound = imsPackage(slot, 1), f2 = imsPackage(slot, 2);
     // A package named only by this slot's carrier config (e.g. Google IMS) is a default, not a
     // third-party override: taking MMTel over still restores to that same default.
-    String previous = imsExplicitOverride(context, slot, subId, 1, bound);
+    String previous = imsExplicitOverride(context, slot, subId, 1, bound, suppliedDefault);
     if (!previous.isEmpty() && !previous.equals(IMS_PACKAGE))
       throw new Failure("OTHER_CARRIER_OVERRIDE_PRESENT");
     requireIdle(context);

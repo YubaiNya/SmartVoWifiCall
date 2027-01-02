@@ -3,8 +3,13 @@ import android.content.Context;
 import android.media.AudioManager;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
+import android.os.PersistableBundle;
+import android.telephony.CarrierConfigManager;
+import android.telephony.SubscriptionInfo;
+import android.telephony.SubscriptionManager;
 import com.smartvowificall.ims.engine.EngineSession;
 import com.smartvowificall.ims.policy.PolicyEngine;
+import com.smartvowificall.ims.root.ImsCarrierOverride;
 import com.smartvowificall.ims.root.RootDaemonProtocol;
 import com.smartvowificall.ims.sms.SmsServiceCentre;
 import java.io.*;
@@ -361,13 +366,48 @@ final class RootSupervisor {
     for(String name:ambiguous)owners.remove(name);
     return owners;
   }
+  // The root helper runs as package "root", for which the phone process returns an empty
+  // carrier config, so the carrier default is read here with the app's READ_PHONE_STATE grant.
+  String carrierImsDefault(int subId, int feature) {
+    try {
+      if (subId < 0) return "";
+      CarrierConfigManager manager = context.getSystemService(CarrierConfigManager.class);
+      if (manager == null) return "";
+      PersistableBundle config = manager.getConfigForSubId(subId);
+      if (config == null) return "";
+      return ImsCarrierOverride.carrierDefault(feature,
+          config.getString(ImsCarrierOverride.KEY_IMS_PACKAGE),
+          config.getString(ImsCarrierOverride.KEY_MMTEL_PACKAGE),
+          config.getString(ImsCarrierOverride.KEY_RCS_PACKAGE));
+    } catch (Throwable ignored) {
+      return "";
+    }
+  }
+  int subIdForSlot(int slot) {
+    try {
+      SubscriptionManager manager = context.getSystemService(SubscriptionManager.class);
+      if (manager == null) return -1;
+      List<SubscriptionInfo> infos = manager.getActiveSubscriptionInfoList();
+      if (infos == null) return -1;
+      int result = -1;
+      for (SubscriptionInfo info : infos)
+        if (info.getSimSlotIndex() == slot) {
+          if (result != -1) return -1;
+          result = info.getSubscriptionId();
+        }
+      return result;
+    } catch (Throwable ignored) {
+      return -1;
+    }
+  }
   // Returns the slot's explicit MMTel IMS override. A package that is only the carrier-config
   // default (config_ims_package_override_string, e.g. Google IMS) is reported as "" so the slot
   // is treated as unconfigured; restoring clears the override back to that same default.
   String currentOverride(int slot) throws Exception {
     if (slot < 0 || slot > 7)
       throw new IOException("INVALID_SLOT");
-    JSONObject response = identityCall("ims-current", String.valueOf(slot));
+    JSONObject response = identityCall("ims-current", String.valueOf(slot),
+        carrierImsDefault(subIdForSlot(slot), 1));
     if (!response.optBoolean("ok"))
       throw new IOException(response.optString("code", "IMS_CONFIG_UNKNOWN"));
     String value = response.optString("package", "").trim();
@@ -377,7 +417,8 @@ final class RootSupervisor {
   }
   void bind(Sim sim) throws Exception {
     JSONObject response = identityCall("ims-bind", String.valueOf(sim.policy.subId),
-        String.valueOf(sim.policy.slotId), sim.policy.simKey, sim.policy.homePlmn);
+        String.valueOf(sim.policy.slotId), sim.policy.simKey, sim.policy.homePlmn,
+        carrierImsDefault(sim.policy.subId, 1));
     if (!response.optBoolean("ok"))
       throw new IOException("IMS_BIND_FAILED");
   }
