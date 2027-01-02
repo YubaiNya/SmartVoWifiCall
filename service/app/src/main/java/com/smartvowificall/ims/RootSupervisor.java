@@ -3,8 +3,13 @@ import android.content.Context;
 import android.media.AudioManager;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
+import android.os.PersistableBundle;
+import android.telephony.CarrierConfigManager;
+import android.telephony.SubscriptionInfo;
+import android.telephony.SubscriptionManager;
 import com.smartvowificall.ims.engine.EngineSession;
 import com.smartvowificall.ims.policy.PolicyEngine;
+import com.smartvowificall.ims.root.ImsCarrierOverride;
 import com.smartvowificall.ims.root.RootDaemonProtocol;
 import com.smartvowificall.ims.sms.SmsServiceCentre;
 import java.io.*;
@@ -147,7 +152,10 @@ final class RootSupervisor {
     }
   }
 
-  private void triggerDaemonBootstrapAsync() {
+  private void triggerDaemonBootstrapAsync() { triggerDaemonBootstrapAsync(false); }
+
+  /** Restart a live daemon that predates the installed APK so it loads the current helper. */
+  private void triggerDaemonBootstrapAsync(boolean restart) {
     long now = System.currentTimeMillis();
     long prev = LAST_DAEMON_BOOTSTRAP_MS.get();
     if (now - prev < 30_000L || !LAST_DAEMON_BOOTSTRAP_MS.compareAndSet(prev, now)) return;
@@ -156,12 +164,19 @@ final class RootSupervisor {
         int myUid = android.os.Process.myUid();
         String apk = context.getApplicationInfo().sourceDir;
         String sock = quote(RootDaemonProtocol.DEFAULT_SOCKET_PATH);
+        String stop = restart
+            ? "for c in /proc/[0-9]*/cmdline; do [ -r \"$c\" ] || continue; "
+              + "case \"$(tr '\\000' ' ' < \"$c\" 2>/dev/null)\" in "
+              + "app_process*com.smartvowificall.ims.root.RootDaemonMain*) "
+              + "p=${c#/proc/}; p=${p%/cmdline}; kill -9 \"$p\" 2>/dev/null || :;; esac; done; "
+              + "rm -f \"$SOCK\" \"$BASE/run/root-daemon.pid\" \"$BASE/run/root-daemon.owner\"; sleep 0.2; "
+            : "";
         String cmd = "BASE=/data/adb/smartvowificall_ims; SOCK=" + sock + "; UID=" + myUid + "; "
             + "mkdir -p \"$BASE/run\" /data/local/tmp/smartvowificall; "
-            + "chmod 0711 /data/local/tmp/smartvowificall; "
+            + "chmod 0711 /data/local/tmp/smartvowificall; " + stop
             + "alive=0; for c in /proc/[0-9]*/cmdline; do [ -r \"$c\" ] || continue; "
             + "case \"$(tr '\\000' ' ' < \"$c\" 2>/dev/null)\" in "
-            + "*com.smartvowificall.ims.root.RootDaemonMain*) alive=1; break;; esac; done; "
+            + "app_process*com.smartvowificall.ims.root.RootDaemonMain*) alive=1; break;; esac; done; "
             + "if [ \"$alive\" = 1 ] && [ -S \"$SOCK\" ]; then "
             + "chown \"0:$UID\" \"$SOCK\" 2>/dev/null || :; chmod 0660 \"$SOCK\" 2>/dev/null || :; "
             + "elif [ \"$alive\" = 0 ]; then "
@@ -178,13 +193,17 @@ final class RootSupervisor {
   private JSONObject identityCall(String... args) throws Exception {
     try {
       JSONObject res = callDaemon("identity", Arrays.asList(args), null);
-      if (res.optBoolean("ok", false)
-          || (!"IDENTITY_UNAVAILABLE".equals(res.optString("code"))
-              && !"SERVICE_UNAVAILABLE".equals(res.optString("code")))) {
+      String code = res.optString("code", "");
+      if (res.optBoolean("ok", false)) return res;
+      if (!"IDENTITY_UNAVAILABLE".equals(code) && !"SERVICE_UNAVAILABLE".equals(code)
+          && !"INVALID_ARGUMENT".equals(code)) {
         return res;
       }
-    } catch (IOException ignored) {
-      triggerDaemonBootstrapAsync();
+      // A resident daemon from an older APK does not know newer identity modes. Route this call
+      // through the updated helper and replace the stale daemon for subsequent calls.
+      if ("INVALID_ARGUMENT".equals(code)) triggerDaemonBootstrapAsync(true);
+    } catch (IOException error) {
+      triggerDaemonBootstrapAsync("INVALID_ARGUMENT".equals(error.getMessage()));
     }
     StringBuilder sb = new StringBuilder();
     for (int i = 0; i < args.length; i++) {
@@ -361,18 +380,59 @@ final class RootSupervisor {
     for(String name:ambiguous)owners.remove(name);
     return owners;
   }
-  // This getter is the effective carrier configuration, not manual-override provenance.
+  // The root helper runs as package "root", for which the phone process returns an empty
+  // carrier config, so the carrier default is read here with the app's READ_PHONE_STATE grant.
+  String carrierImsDefault(int subId, int feature) {
+    try {
+      if (subId < 0) return "";
+      CarrierConfigManager manager = context.getSystemService(CarrierConfigManager.class);
+      if (manager == null) return "";
+      PersistableBundle config = manager.getConfigForSubId(subId);
+      if (config == null) return "";
+      return ImsCarrierOverride.carrierDefault(feature,
+          config.getString(ImsCarrierOverride.KEY_IMS_PACKAGE),
+          config.getString(ImsCarrierOverride.KEY_MMTEL_PACKAGE),
+          config.getString(ImsCarrierOverride.KEY_RCS_PACKAGE));
+    } catch (Throwable ignored) {
+      return "";
+    }
+  }
+  int subIdForSlot(int slot) {
+    try {
+      SubscriptionManager manager = context.getSystemService(SubscriptionManager.class);
+      if (manager == null) return -1;
+      List<SubscriptionInfo> infos = manager.getActiveSubscriptionInfoList();
+      if (infos == null) return -1;
+      int result = -1;
+      for (SubscriptionInfo info : infos)
+        if (info.getSimSlotIndex() == slot) {
+          if (result != -1) return -1;
+          result = info.getSubscriptionId();
+        }
+      return result;
+    } catch (Throwable ignored) {
+      return -1;
+    }
+  }
+  // Returns the slot's explicit MMTel IMS override. A package that is only the carrier-config
+  // default (config_ims_package_override_string, e.g. Google IMS) is reported as "" so the slot
+  // is treated as unconfigured; restoring clears the override back to that same default.
   String currentOverride(int slot) throws Exception {
     if (slot < 0 || slot > 7)
       throw new IOException("INVALID_SLOT");
-    String value = run("cmd phone ims get-ims-service -s " + slot + " -c -f 1").trim();
+    JSONObject response = identityCall("ims-current", String.valueOf(slot),
+        carrierImsDefault(subIdForSlot(slot), 1));
+    if (!response.optBoolean("ok"))
+      throw new IOException(response.optString("code", "IMS_CONFIG_UNKNOWN"));
+    String value = response.optString("package", "").trim();
     if (!value.isEmpty() && !value.matches("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+"))
       throw new IOException("IMS_CONFIG_UNKNOWN");
     return value;
   }
   void bind(Sim sim) throws Exception {
     JSONObject response = identityCall("ims-bind", String.valueOf(sim.policy.subId),
-        String.valueOf(sim.policy.slotId), sim.policy.simKey, sim.policy.homePlmn);
+        String.valueOf(sim.policy.slotId), sim.policy.simKey, sim.policy.homePlmn,
+        carrierImsDefault(sim.policy.subId, 1));
     if (!response.optBoolean("ok"))
       throw new IOException("IMS_BIND_FAILED");
   }

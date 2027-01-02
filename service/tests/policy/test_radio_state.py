@@ -141,6 +141,11 @@ with tempfile.TemporaryDirectory(prefix="radio-state-host-") as directory:
 # Exercise the real supervisor boundary: a daemon error must reach the policy loop,
 # while an accepted asynchronous OFF request remains a normal pending result.
 supervisor = (APP / "RootSupervisor.java").read_text(encoding="utf-8")
+# A resident daemon from an older APK returns INVALID_ARGUMENT for new identity modes.
+# The app must fall back to the updated helper and replace that daemon.
+assert '"INVALID_ARGUMENT".equals(code)' in supervisor
+assert 'triggerDaemonBootstrapAsync(true)' in supervisor
+assert 'app_process*com.smartvowificall.ims.root.RootDaemonMain*)' in supervisor
 start = supervisor.index("  boolean holdRadio(Sim sim) throws Exception {")
 end = supervisor.index("\n  void verifyRadioOff", start)
 hold_method = supervisor[start:end]

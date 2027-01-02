@@ -25,6 +25,10 @@ subprocess.run([str(JDK / "bin/javac.exe"), "-encoding", "UTF-8", "--release", "
                 str(SOURCE / "policy/RegistrationRouting.java"), str(HERE / "RegistrationRoutingTest.java")], check=True)
 subprocess.run([str(JDK / "bin/java.exe"), "-cp", str(OUT), "RegistrationRoutingTest"], check=True)
 subprocess.run([str(JDK / "bin/javac.exe"), "-encoding", "UTF-8", "--release", "8", "-d", str(OUT),
+                str(SOURCE / "root/ImsCarrierOverride.java"), str(HERE / "ImsCarrierOverrideTest.java")], check=True)
+subprocess.run([str(JDK / "bin/java.exe"), "-cp", str(OUT),
+                "com.smartvowificall.ims.root.ImsCarrierOverrideTest"], check=True)
+subprocess.run([str(JDK / "bin/javac.exe"), "-encoding", "UTF-8", "--release", "8", "-d", str(OUT),
                 str(SOURCE / "policy/VoiceServiceOverride.java"), str(HERE / "VoiceServiceOverrideTest.java")], check=True)
 subprocess.run([str(JDK / "bin/java.exe"), "-cp", str(OUT), "VoiceServiceOverrideTest"], check=True)
 subprocess.run([str(JDK / "bin/javac.exe"), "-encoding", "UTF-8", "--release", "8", "-d", str(OUT),
@@ -106,7 +110,7 @@ SDK = Path(os.environ.get("VOWIFI_ANDROID_SDK", r"D:\Android\Sdk"))
 ANDROID = SDK / "platforms/android-36/android.jar"
 ANDROID_OUT = HERE / ".android-build"
 ANDROID_OUT.mkdir(exist_ok=True)
-android_sources = [SOURCE / "network/InterfaceInventory.java", SOURCE / "root/RootIdentityMain.java", SOURCE / "root/LpaSlotLock.java", SOURCE / "root/SimCredentials.java", SOURCE / "sms/SmsServiceCentre.java",
+android_sources = [SOURCE / "network/InterfaceInventory.java", SOURCE / "root/RootIdentityMain.java", SOURCE / "root/ImsCarrierOverride.java", SOURCE / "root/LpaSlotLock.java", SOURCE / "root/SimCredentials.java", SOURCE / "sms/SmsServiceCentre.java",
                    SOURCE / "policy/ExclusiveRadio.java", SOURCE / "policy/ChipsetStrategy.java", SOURCE / "clash/ClashConfig.java", HERE / "RootIdentityValidationTest.java"]
 # Match app/build.gradle.kts: system APIs must precede the public SDK stubs.
 classpath = os.pathsep.join([str(ROOT / "deps/android-system.jar"), str(ANDROID)])
